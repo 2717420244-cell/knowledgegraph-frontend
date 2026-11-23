@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import {
-  listNotes, getNote, createNote, updateNote, deleteNote, searchNotes, parseNote
+  listNotes, getNote, createNote, updateNote, deleteNote, searchNotes, parseNote, importNoteFile
 } from '@/api/notes'
 import { importSampleNotes, SAMPLE_NOTES } from '@/api/samples'
 import ModalShell from '@/components/ModalShell.vue'
@@ -16,6 +16,14 @@ const errorMsg = ref('')
 // 示例笔记导入状态（空状态引导）
 const importing = ref(false)
 const importProgress = ref(null)   // { index, total, title, phase }
+
+// 文件导入（.md / .txt）：上传只建笔记，解析由前端紧接着逐个触发
+const MAX_IMPORT_BYTES = 1024 * 1024
+const ALLOWED_EXT = ['md', 'markdown', 'txt']
+const fileInput = ref(null)
+const dragging = ref(false)          // 正在拖文件到页面上
+const uploading = ref(false)         // 导入中
+const uploadProgress = ref(null)     // { index, total, name, phase: 'creating'|'parsing' }
 
 // 编辑弹窗
 const showDialog = ref(false)
@@ -226,13 +234,146 @@ async function handleImportSamples() {
     importProgress.value = null
   }
 }
+
+/* ---------------- 文件导入 ---------------- */
+
+function extOf(name) {
+  const i = name.lastIndexOf('.')
+  return i < 0 ? '' : name.slice(i + 1).toLowerCase()
+}
+
+/** 返回空串表示通过，否则返回拒绝原因 */
+function validateFile(file) {
+  if (!ALLOWED_EXT.includes(extOf(file.name))) return `《${file.name}》不是 .md / .markdown / .txt`
+  if (file.size === 0) return `《${file.name}》是空文件`
+  if (file.size > MAX_IMPORT_BYTES) return `《${file.name}》超过 1MB`
+  return ''
+}
+
+function triggerFilePick() {
+  if (uploading.value) return
+  fileInput.value?.click()
+}
+
+function pickFiles(e) {
+  const files = Array.from(e.target.files || [])
+  e.target.value = ''            // 清空才能再次选中同一个文件
+  if (files.length) importFiles(files)
+}
+
+function onDragOver(e) {
+  if (uploading.value) return
+  e.dataTransfer.dropEffect = 'copy'
+  dragging.value = true
+}
+
+function onDragLeave(e) {
+  // 在子元素之间移动也会触发 dragleave，只有真正离开页面时才隐藏遮罩
+  if (!e.currentTarget.contains(e.relatedTarget)) dragging.value = false
+}
+
+function onDrop(e) {
+  dragging.value = false
+  if (uploading.value) return
+  const files = Array.from(e.dataTransfer?.files || [])
+  if (files.length) importFiles(files)
+}
+
+/**
+ * 导入一批文件：前端先筛（扩展名/大小），再逐个「上传建笔记 → 解析」。
+ * 串行是故意的：解析要调大模型，并发会把限流（5 次/分钟）瞬间打满。
+ */
+async function importFiles(files) {
+  const accepted = []
+  for (const f of files) {
+    const err = validateFile(f)
+    if (err) {
+      ui.toast(err, 'warning', 5000)
+      continue
+    }
+    accepted.push(f)
+  }
+  if (!accepted.length) return
+
+  const ok = await ui.confirm({
+    title: '导入文件',
+    message: `将导入 ${accepted.length} 个文件为笔记，并逐个调用大模型解析（每个约 10~30 秒）。现在开始吗？`,
+    confirmText: '开始导入'
+  })
+  if (!ok) return
+
+  uploading.value = true
+  let created = 0
+  let parsed = 0
+  let failed = 0
+  let rateLimited = false
+
+  try {
+    for (let i = 0; i < accepted.length; i++) {
+      const file = accepted[i]
+      uploadProgress.value = { index: i, total: accepted.length, name: file.name, phase: 'creating' }
+
+      let noteId = null
+      try {
+        const vo = await importNoteFile(file)
+        noteId = vo.id
+        created++
+      } catch (e) {
+        failed++
+        ui.toast(`《${file.name}》导入失败：${e.message || '未知错误'}`, 'error', 5000)
+        continue
+      }
+
+      if (rateLimited) continue    // 已被限流，剩下的先留 draft
+
+      uploadProgress.value = { index: i, total: accepted.length, name: file.name, phase: 'parsing' }
+      try {
+        await parseNote(noteId)
+        parsed++
+      } catch (e) {
+        failed++
+        if ((e.message || '').includes('操作太频繁')) {
+          rateLimited = true
+          ui.toast('已达解析上限（5 次/分钟），剩余笔记保留为「未解析」，稍后可手动解析', 'warning', 6000)
+        } else {
+          ui.toast(`《${file.name}》解析失败：${e.message || '未知错误'}`, 'error', 5000)
+        }
+      }
+      await loadNotes()
+    }
+
+    await loadNotes()
+    let msg = `导入完成：新建 ${created} 篇，已解析 ${parsed} 篇`
+    if (failed > 0) msg += `，失败 ${failed} 篇`
+    ui.toast(msg, failed > 0 || rateLimited ? 'warning' : 'success', 6000)
+  } catch (e) {
+    ui.toast('导入失败：' + (e.message || '未知错误'), 'error')
+  } finally {
+    uploading.value = false
+    uploadProgress.value = null
+  }
+}
 </script>
 
 <template>
-  <div class="notes-page">
+  <div
+      class="notes-page"
+      @dragover.prevent="onDragOver"
+      @dragleave="onDragLeave"
+      @drop.prevent="onDrop"
+  >
     <div class="page-bar">
       <h2>我的笔记</h2>
       <button class="btn primary" @click="openCreate">+ 新建笔记</button>
+      <button class="btn" :disabled="uploading" @click="triggerFilePick">导入文件</button>
+      <input
+          ref="fileInput"
+          class="file-input"
+          type="file"
+          multiple
+          accept=".md,.markdown,.txt"
+          @change="pickFiles"
+      />
       <input
           v-model="keyword"
           class="search"
@@ -285,6 +426,22 @@ async function handleImportSamples() {
         </template>
       </div>
 
+      <!-- 文件导入进度 -->
+      <div v-if="uploading" class="empty importing">
+        <p class="empty-title">正在导入文件...</p>
+        <p v-if="uploadProgress" class="empty-desc">
+          第 {{ uploadProgress.index + 1 }} / {{ uploadProgress.total }} 个：《{{ uploadProgress.name }}》
+          {{ uploadProgress.phase === 'creating' ? '（上传中）' : '（大模型解析中，约 10~30 秒）' }}
+        </p>
+        <div class="progress-bar">
+          <div
+              class="progress-inner"
+              :style="{ width: uploadProgress ? ((uploadProgress.index + (uploadProgress.phase === 'parsing' ? 0.5 : 0)) / uploadProgress.total * 100) + '%' : '0%' }"
+          ></div>
+        </div>
+        <p class="empty-tip">导入期间请勿关闭或刷新页面</p>
+      </div>
+
       <!-- 导入进度 -->
       <div v-if="importing" class="empty importing">
         <p class="empty-title">正在导入示例笔记...</p>
@@ -320,11 +477,20 @@ async function handleImportSamples() {
         </button>
       </template>
     </ModalShell>
+
+    <!-- 拖拽遮罩：拖到页面上任意位置都能导入 -->
+    <div v-if="dragging && !uploading" class="drop-mask">
+      <div class="drop-box">
+        <p class="drop-title">松开即可导入</p>
+        <p class="drop-desc">支持 .md / .markdown / .txt，单个不超过 1MB；导入后会自动逐个解析</p>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .notes-page {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -344,6 +510,25 @@ async function handleImportSamples() {
 }
 .search:focus { border-color: var(--color-primary); }
 .hint-text { font-size: 12px; color: var(--color-text-faint); }
+
+/* 隐藏原生 file input，点「导入文件」按钮时用 JS 触发 */
+.file-input { display: none; }
+
+.drop-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, .82);
+  border: 2px dashed var(--color-primary);
+  border-radius: var(--radius-md);
+  pointer-events: none;
+  z-index: 20;
+}
+.drop-box { text-align: center; }
+.drop-title { font-size: 18px; font-weight: 600; color: var(--color-primary); }
+.drop-desc { margin-top: 6px; font-size: 13px; color: var(--color-text-muted); }
 
 .list {
   flex: 1;

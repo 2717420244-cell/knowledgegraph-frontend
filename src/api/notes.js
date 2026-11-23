@@ -30,3 +30,15 @@ export const searchNotes = (keyword) =>
  */
 export const parseNote = (id) =>
   request.post(`/notes/${id}/parse`)
+
+/**
+ * 上传 .md / .txt 文件导入为笔记。
+ * 只建笔记，不解析（解析要 10~30 秒，塞进上传请求会让 multipart 请求超时）；
+ * 导入成功后调用方再逐个调 parseNote。
+ * 后端限制单文件 1MB，多文件请逐个调用。
+ */
+export const importNoteFile = (file) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  return request.post('/notes/import', fd)
+}
