@@ -1,13 +1,13 @@
 <script setup>
-import { ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import * as d3 from 'd3'
-import { useAuthStore } from '@/stores/auth'
-import { useRouter } from 'vue-router'
+import ModalShell from '@/components/ModalShell.vue'
 import { getOverview, getSubgraph, getNodeDetail, searchNodes } from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
+import { LABEL_COLORS, GRAPH_LABELS, colorOf } from '@/constants/colors'
+import { useUiStore } from '@/stores/ui'
 
-const router = useRouter()
-const authStore = useAuthStore()
+const ui = useUiStore()
 
 const svgRef = ref(null)
 const loading = ref(false)
@@ -15,45 +15,43 @@ const errorMsg = ref('')
 const graphNotice = ref('')
 const selectedNode = ref(null)
 
-// 轻提示：4 秒后自动消失，避免一次失败把错误条永久钉在页面上
-let tipTimer = null
-function flashError(msg) {
-  errorMsg.value = msg
-  clearTimeout(tipTimer)
-  tipTimer = setTimeout(() => { errorMsg.value = '' }, 4000)
-}
-
 async function selectNode(d) {
   // Document 等非实体节点没有 name，按 name 查详情只会拿到 404
   if (!d || !d.name) {
-    flashError('该节点不是实体，没有详情可查')
+    ui.toast('该节点不是实体，没有详情可查', 'warning')
     return
   }
   try {
     selectedNode.value = await getNodeDetail(d.name)
   } catch (e) {
     selectedNode.value = null
-    flashError('节点详情加载失败：' + (e.message || '未知错误'))
+    ui.toast('节点详情加载失败：' + (e.message || '未知错误'), 'error')
   }
 }
 
 async function expandNode(d) {
   if (!d || !d.name) {
-    flashError('该节点不是实体，无法展开')
+    ui.toast('该节点不是实体，无法展开', 'warning')
     return
   }
   loading.value = true
   try {
     const data = await getSubgraph(d.name, 2)
-    // 子图为空时不要 render：render 会先清空画布，
+    // 子图为空时不要重画：否则会清空已有画布，
     // 结果就是"双击一下，整张图没了"
     if (!data || !data.nodes || data.nodes.length === 0) {
-      flashError(`「${d.name}」暂无关联实体`)
+      ui.toast(`「${d.name}」暂无关联实体`, 'info')
       return
     }
-    render(data)
+    // 增量合并，而不是用子图替换整张图 —— 否则双击后其它节点全消失
+    const { addedNodes, addedEdges } = mergeSubgraph(data, d)
+    if (addedNodes === 0 && addedEdges === 0) {
+      ui.toast(`「${d.name}」的邻居已经都在图上了`, 'info')
+    } else {
+      ui.toast(`已展开「${d.name}」：新增 ${addedNodes} 个实体、${addedEdges} 条关系`, 'success')
+    }
   } catch (e) {
-    flashError('加载子图失败：' + (e.message || '未知错误'))
+    ui.toast('加载子图失败：' + (e.message || '未知错误'), 'error')
   } finally {
     loading.value = false
   }
@@ -66,12 +64,15 @@ async function handleSearch() {
   try {
     const results = await searchNodes(keyword.value.trim())
     if (results.length === 0) {
-      alert('没找到相关知识点')
+      ui.toast('没找到相关知识点', 'warning')
       return
+    }
+    if (results.length > 1) {
+      ui.toast(`找到 ${results.length} 个相关知识点，先展示「${results[0].name}」`, 'info')
     }
     await expandNode({ name: results[0].name })
   } catch (e) {
-    alert('搜索失败：' + (e.message || '未知错误'))
+    ui.toast('搜索失败：' + (e.message || '未知错误'), 'error')
   }
 }
 
@@ -79,12 +80,10 @@ const showCreateDialog = ref(false)
 const creating = ref(false)
 const newNote = ref({ title: '', content: '' })
 
-/**
- * 新建笔记并立刻解析，解析完刷新图谱。
- */
+/** 新建笔记并立刻解析，解析完刷新图谱 */
 async function createAndParse() {
   if (!newNote.value.title.trim() || !newNote.value.content.trim()) {
-    alert('标题和正文都要填')
+    ui.toast('标题和正文都要填', 'warning')
     return
   }
   creating.value = true
@@ -98,24 +97,14 @@ async function createAndParse() {
     newNote.value = { title: '', content: '' }
     await loadOverview()      // 重新拉图谱，新节点立刻出现
   } catch (e) {
-    alert('失败：' + (e.message || '未知错误'))
+    ui.toast('失败：' + (e.message || '未知错误'), 'error')
   } finally {
     creating.value = false
   }
 }
 
 let simulation = null
-
-// 不同标签用不同颜色（只列实体：Document 是笔记本身，不进图谱）
-const LABEL_COLORS = {
-  Concept: '#4e79a7',
-  Person: '#e15759',
-  Event: '#76b7b2'
-}
-
-function colorOf(label) {
-  return LABEL_COLORS[label] || '#999'
-}
+let resizeObserver = null
 
 // 被隐藏的标签集合（点击图例切换）
 const hiddenLabels = ref(new Set())
@@ -155,7 +144,7 @@ function applyLabelFilter() {
 }
 
 /** 悬停高亮：该节点及其邻居保持高亮，其余降透明度 */
-function highlightNeighbors(d, hovered) {
+function highlightNeighbors(d) {
   const svg = d3.select(svgRef.value)
 
   // 邻居集合（d3 把 link 的 source/target 替换成了节点对象，直接可用）
@@ -184,13 +173,13 @@ function clearHighlight() {
 
 onMounted(async () => {
   await loadOverview()
+  observeCanvasResize()
 })
 
 onUnmounted(() => {
   // 组件销毁时必须停掉仿真，否则它会在后台一直算，内存泄漏
   simulation?.stop()
-  // 顺手清掉错误提示的定时器，避免刷新到别的页面后还去改已卸载组件的状态
-  clearTimeout(tipTimer)
+  resizeObserver?.disconnect()
 })
 
 async function loadOverview() {
@@ -198,7 +187,13 @@ async function loadOverview() {
   errorMsg.value = ''
   try {
     const data = await getOverview(300)
-    render(data)
+    // 节点过多时后端只返回关联度最高的一批，这里明说一句，避免用户以为图谱漏了东西
+    graphNotice.value = data.truncated
+      ? `图谱共 ${data.totalNodes} 个实体，当前只展示关联度最高的 ${data.nodes.length} 个（双击节点可下钻查看局部）`
+      : ''
+    graphNodes = (data.nodes || []).map(n => ({ ...n }))
+    graphLinks = (data.edges || []).map(e => ({ ...e }))
+    drawGraph({ resetView: true })
   } catch (e) {
     errorMsg.value = e.message || '加载图谱失败'
   } finally {
@@ -207,17 +202,89 @@ async function loadOverview() {
 }
 
 /**
- * 渲染力导向图。
- * data: { nodes: [{id, name, label, degree}], edges: [{source, target, relation}] }
+ * 窗口尺寸变化时重排力导向图。
+ * 原先 forceCenter 只在 render 时取一次画布尺寸，改窗口/切全屏后整张图会偏在一角。
  */
-function render(data) {
+function observeCanvasResize() {
+  const el = svgRef.value
+  if (!el || typeof ResizeObserver === 'undefined') return
+
+  resizeObserver?.disconnect()
+  resizeObserver = new ResizeObserver(() => {
+    if (!simulation) return
+    const width = el.clientWidth
+    const height = el.clientHeight
+    if (!width || !height) return
+    simulation
+        .force('center', d3.forceCenter(width / 2, height / 2))
+        .force('x', d3.forceX(width / 2).strength(0.05))
+        .force('y', d3.forceY(height / 2).strength(0.05))
+    simulation.alpha(0.3).restart()
+  })
+  resizeObserver.observe(el)
+}
+
+// 画布上的数据：下钻时只做增量合并，不整张替换
+let graphNodes = []
+let graphLinks = []
+// 当前缩放状态：合并后保持视角，显示全图时重置
+let graphTransform = null
+// 画布上已有的节点数（模板里要禁用「显示全图」，所以需要响应式）
+const nodeCount = ref(0)
+
+const idOf = v => (v && typeof v === 'object' ? v.id : v)
+const edgeKey = e => `${idOf(e.source)}||${e.relation}||${idOf(e.target)}`
+
+/**
+ * 把下钻得到的子图合并进当前画布（已存在的节点/关系不重复添加）。
+ * anchor 是触发下钻的节点：新节点从它周围冒出来，而不是从画布中心乱入。
+ * 返回 { addedNodes, addedEdges } 供提示文案使用。
+ */
+function mergeSubgraph(data, anchor) {
+  const byId = new Map(graphNodes.map(n => [n.id, n]))
+  let addedNodes = 0
+  ;(data.nodes || []).forEach(n => {
+    const exist = byId.get(n.id)
+    if (exist) {
+      // 已知节点只更新属性，位置保留，避免整张图重新抖散
+      exist.name = n.name ?? exist.name
+      exist.label = n.label ?? exist.label
+      exist.degree = n.degree ?? exist.degree
+    } else {
+      const angle = Math.random() * Math.PI * 2
+      const radius = 40 + Math.random() * 40
+      const copy = {
+        ...n,
+        x: (anchor?.x ?? 0) + Math.cos(angle) * radius,
+        y: (anchor?.y ?? 0) + Math.sin(angle) * radius
+      }
+      graphNodes.push(copy)
+      byId.set(copy.id, copy)
+      addedNodes++
+    }
+  })
+
+  const seen = new Set(graphLinks.map(edgeKey))
+  let addedEdges = 0
+  ;(data.edges || []).forEach(e => {
+    const key = edgeKey(e)
+    if (seen.has(key)) return
+    graphLinks.push({ ...e })
+    seen.add(key)
+    addedEdges++
+  })
+
+  if (addedNodes || addedEdges) drawGraph({ resetView: false })
+  return { addedNodes, addedEdges }
+}
+
+/**
+ * 重画力导向图，复用 graphNodes / graphLinks，已有节点位置保留。
+ * resetView=true 用于「显示全图」和首次加载，把缩放重置回 100%。
+ */
+function drawGraph({ resetView = false } = {}) {
   const el = svgRef.value
   if (!el) return
-
-  // 节点过多时后端只返回关联度最高的一批，这里明说一句，避免用户以为图谱漏了东西
-  graphNotice.value = data.truncated
-    ? `图谱共 ${data.totalNodes} 个实体，当前只展示关联度最高的 ${data.nodes.length} 个（双击节点可下钻查看局部）`
-    : ''
 
   const width = el.clientWidth
   const height = el.clientHeight
@@ -226,10 +293,10 @@ function render(data) {
   simulation?.stop()
   d3.select(el).selectAll('*').remove()
 
-  // 必须深拷贝：d3 会把 edges 里的 source/target 从字符串替换成节点对象，
-  // 直接改原数据会导致二次渲染时 id 对不上
-  const nodes = data.nodes.map(n => ({ ...n }))
-  const links = data.edges.map(e => ({ ...e }))
+  // forceLink 会把 source/target 换成节点对象，所以连线每次重画都用新拷贝
+  const nodes = graphNodes
+  const links = graphLinks.map(e => ({ ...e }))
+  nodeCount.value = nodes.length
 
   const svg = d3.select(el)
 
@@ -239,10 +306,21 @@ function render(data) {
   const zoom = d3.zoom()
       .scaleExtent([0.2, 5])          // 缩放范围
       .on('zoom', (event) => {
+        graphTransform = event.transform
         container.attr('transform', event.transform)
       })
 
   svg.call(zoom)
+  // 双击节点要用来下钻，必须禁掉 d3 默认的「双击放大」，否则会同时缩放
+  svg.on('dblclick.zoom', null)
+
+  // 加载全图时视角归位；下钻合并时沿用当前缩放，画面不跳
+  if (resetView) {
+    graphTransform = null
+    svg.call(zoom.transform, d3.zoomIdentity)
+  } else if (graphTransform) {
+    svg.call(zoom.transform, graphTransform)
+  }
 
   // ---------- 力学仿真 ----------
   simulation = d3.forceSimulation(nodes)
@@ -274,7 +352,7 @@ function render(data) {
       .style('cursor', 'pointer')
       .call(dragBehavior())
       .on('mouseenter', (event, d) => {
-        highlightNeighbors(d, true)
+        highlightNeighbors(d)
       })
       .on('mouseleave', () => {
         clearHighlight()
@@ -298,11 +376,6 @@ function render(data) {
       .attr('dy', 4)
       .style('pointer-events', 'none')
 
-    
-      
-
-
-
   // ---------- 每帧更新位置 ----------
   simulation.on('tick', () => {
     link
@@ -311,6 +384,9 @@ function render(data) {
     node.attr('cx', d => d.x).attr('cy', d => d.y)
     label.attr('x', d => d.x).attr('y', d => d.y)
   })
+
+  // 新生成的 DOM 默认全亮，重画后要把图例过滤状态重新套一遍
+  applyLabelFilter()
 }
 
 /** 节点半径：度数越大画得越大 */
@@ -336,220 +412,223 @@ function dragBehavior() {
         d.fy = null
       })
 }
-
-function handleLogout() {
-  authStore.logout()
-  router.push('/login')
-}
 </script>
 
 <template>
   <div class="graph-page">
-    <header>
+    <div class="page-bar">
       <h2>知识图谱</h2>
       <input
-          class="header-input"
           v-model="keyword"
+          class="search"
           placeholder="搜索知识点"
           @keyup.enter="handleSearch"
       />
-      <span class="user">欢迎，{{ authStore.username }}</span>
-      <button @click="router.push('/chat')">问答</button>
-      <button @click="router.push('/dashboard')">统计</button>
-      <button class="primary-btn" @click="showCreateDialog = true">+ 新建并解析</button>
-      <button @click="router.push('/notes')">笔记</button>
-      <button @click="router.push('/settings')">设置</button>
-      <button @click="handleLogout">退出</button>
-    </header>
-    <p v-if="loading" class="tip">加载中...</p>
+      <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
+      <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
+      <span class="spacer"></span>
+      <span class="hint-text">单击查看详情 · 双击展开邻居 · 滚轮缩放</span>
+    </div>
+
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
     <p v-if="graphNotice" class="tip info">{{ graphNotice }}</p>
 
-    <svg ref="svgRef" class="canvas"></svg>
+    <div class="canvas-wrap">
+      <svg ref="svgRef" class="canvas"></svg>
+      <div v-if="loading" class="canvas-loading">加载中...</div>
 
-    <aside v-if="selectedNode" class="drawer">
-      <h3>{{ selectedNode.name }}</h3>
-      <span class="badge">{{ selectedNode.label }}</span>
-      <p class="desc">{{ selectedNode.description || '暂无描述' }}</p>
+      <aside v-if="selectedNode" class="drawer">
+        <button class="drawer-close" aria-label="关闭详情" @click="selectedNode = null">×</button>
+        <h3>{{ selectedNode.name }}</h3>
+        <span class="badge">{{ selectedNode.label }}</span>
+        <p class="desc">{{ selectedNode.description || '暂无描述' }}</p>
 
-      <h4>关联知识点</h4>
-      <ul>
-        <li v-for="(nb, i) in selectedNode.neighbors" :key="i">
-          {{ nb.outgoing ? '→' : '←' }}
-          <b>{{ nb.relation }}</b>
-          {{ nb.otherName }}
-        </li>
-      </ul>
+        <h4>关联知识点</h4>
+        <ul>
+          <li v-for="(nb, i) in selectedNode.neighbors" :key="i">
+            {{ nb.outgoing ? '→' : '←' }}
+            <b>{{ nb.relation }}</b>
+            {{ nb.otherName }}
+          </li>
+        </ul>
 
-      <h4>出自笔记</h4>
-      <ul>
-        <li v-for="sn in selectedNode.sourceNotes" :key="sn.noteId">
-          {{ sn.title }}
-        </li>
-      </ul>
+        <h4>出自笔记</h4>
+        <ul>
+          <li v-for="sn in selectedNode.sourceNotes" :key="sn.noteId">
+            {{ sn.title }}
+          </li>
+        </ul>
+      </aside>
 
-      <button @click="selectedNode = null">关闭</button>
-    </aside>
-
-    <div class="legend">
-      <span
-          v-for="(color, label) in LABEL_COLORS"
-          :key="label"
-          class="legend-item"
-          :class="{ off: hiddenLabels.has(label) }"
-          @click="toggleLabel(label)"
-      >
-        <i :style="{ background: color }"></i>{{ label }}
-      </span>
-    </div>
-
-    <!-- 新建笔记并解析弹窗（已从 legend 中移出，修复嵌套结构错误） -->
-    <div v-if="showCreateDialog" class="mask" @click.self="showCreateDialog = false">
-      <div class="dialog">
-        <h3>新建笔记并解析</h3>
-        <p class="hint">粘贴一段技术笔记，系统会自动抽取实体关系加入图谱</p>
-
-        <input v-model="newNote.title" placeholder="标题，例如：Transformer 笔记" />
-        <textarea
-            v-model="newNote.content"
-            rows="12"
-            placeholder="粘贴正文，例如：Transformer 的核心是自注意力机制..."
-        ></textarea>
-
-        <div class="dialog-actions">
-          <button @click="showCreateDialog = false">取消</button>
-          <button class="primary" :disabled="creating" @click="createAndParse">
-            {{ creating ? '解析中（约 10-30 秒）...' : '创建并解析' }}
-          </button>
-        </div>
+      <div class="legend">
+        <span
+            v-for="label in GRAPH_LABELS"
+            :key="label"
+            class="legend-item"
+            :class="{ off: hiddenLabels.has(label) }"
+            @click="toggleLabel(label)"
+        >
+          <i :style="{ background: LABEL_COLORS[label] }"></i>{{ label }}
+        </span>
       </div>
     </div>
+
+    <ModalShell
+        v-if="showCreateDialog"
+        title="新建笔记并解析"
+        :closable="!creating"
+        @close="showCreateDialog = false"
+    >
+      <p>粘贴一段技术笔记，系统会自动抽取实体关系加入图谱。</p>
+      <input v-model="newNote.title" placeholder="标题，例如：Transformer 笔记" />
+      <textarea
+          v-model="newNote.content"
+          rows="12"
+          placeholder="粘贴正文，例如：Transformer 的核心是自注意力机制..."
+      ></textarea>
+      <template #actions>
+        <button class="btn" :disabled="creating" @click="showCreateDialog = false">取消</button>
+        <button class="btn primary" :disabled="creating" @click="createAndParse">
+          {{ creating ? '解析中（约 10-30 秒）...' : '创建并解析' }}
+        </button>
+      </template>
+    </ModalShell>
   </div>
 </template>
 
 <style scoped>
-.graph-page { 
+.graph-page {
   width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
-  position: relative; 
+  position: relative;
 }
-header {
-  height: 56px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 0 20px;
-  background: #2c5364;
-  color: #fff;
-}
-h2 { font-size: 18px; margin: 0; }
-.user { margin-left: auto; font-size: 13px; opacity: .85; }
-header button {
-  padding: 6px 14px;
-  background: transparent;
-  color: #fff;
-  border: 1px solid rgba(255,255,255,.5);
-  border-radius: 4px;
-  cursor: pointer;
-}
-.header-input {
+
+.search {
   width: 200px;
   padding: 6px 12px;
-  border: 1px solid rgba(255, 255, 255, .35);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, .12);
-  color: #fff;
+  font-family: inherit;
   font-size: 13px;
+  color: var(--color-text);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
   outline: none;
 }
-.header-input::placeholder {
-  color: rgba(255, 255, 255, .5);
+.search:focus { border-color: var(--color-primary); }
+.hint-text { font-size: 12px; color: var(--color-text-faint); }
+
+.canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
 }
-.header-input:focus {
-  border-color: rgba(255, 255, 255, .75);
+.canvas {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  display: block;
+  background: var(--color-bg);
 }
-.canvas { flex: 1; width: 100%; background: #fafafa; }
+
+/* 加载提示浮在画布上，不挤占 svg 高度（否则每次加载画布都会抖一下） */
+.canvas-loading {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  background: rgba(255, 255, 255, .95);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  box-shadow: var(--shadow-sm);
+  z-index: 12;
+  pointer-events: none;
+}
+
 .legend {
   position: absolute;
-  left: 16px; bottom: 16px;
-  display: flex; gap: 12px;
-  background: rgba(255,255,255,.92);
-  border: 1px solid #e0e0e0;
-  border-radius: 6px;
+  left: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
   padding: 8px 14px;
   font-size: 12px;
-  color: #555;
+  color: var(--color-text-secondary);
+  background: rgba(255, 255, 255, .92);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
   z-index: 10;
 }
 .legend-item {
-  display: inline-flex; align-items: center; gap: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   user-select: none;
-  padding: 2px 4px;
-  border-radius: 4px;
 }
 .legend-item:hover { background: #f0f4f8; }
 .legend-item.off { opacity: .4; text-decoration: line-through; }
-.legend i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-.tip { padding: 12px 20px; font-size: 13px; color: #666; }
-.error { color: #e74c3c; }
-.info { color: #8a6d3b; background: #fcf8e3; }
+.legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
 .drawer {
   position: absolute;
-  right: 0; top: 56px; bottom: 0;
-  width: 320px;
-  background: #fff;
-  border-left: 1px solid #e0e0e0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: min(320px, 85%);
   padding: 20px;
   overflow-y: auto;
-  box-shadow: -2px 0 8px rgba(0,0,0,.08);
+  background: var(--color-surface);
+  border-left: 1px solid var(--color-border);
+  box-shadow: -2px 0 8px rgba(0, 0, 0, .08);
+  z-index: 11;
 }
-.drawer h3 { margin-bottom: 8px; }
+.drawer-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 26px;
+  height: 26px;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--color-text-muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+.drawer-close:hover { color: var(--color-text); }
+.drawer h3 { margin-bottom: 8px; padding-right: 26px; }
 .badge {
   display: inline-block;
   padding: 2px 8px;
-  background: #eef2f5;
-  border-radius: 10px;
   font-size: 12px;
   color: #666;
+  background: #eef2f5;
+  border-radius: 10px;
 }
-.desc { margin: 12px 0 20px; font-size: 13px; line-height: 1.6; color: #555; }
-.drawer h4 { font-size: 13px; color: #888; margin: 16px 0 8px; }
+.desc { margin: 12px 0 20px; font-size: 13px; line-height: 1.6; color: var(--color-text-secondary); }
+.drawer h4 { margin: 16px 0 8px; font-size: 13px; color: var(--color-text-muted); }
 .drawer ul { list-style: none; font-size: 13px; }
 .drawer li { padding: 5px 0; border-bottom: 1px solid #f2f2f2; }
-.primary-btn {
-  padding: 6px 14px;
-  background: #4e79a7;
-  color: #fff;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 13px;
+
+@media (max-width: 900px) {
+  .search { width: 160px; }
+  .hint-text { display: none; }
 }
-.mask {
-  position: absolute; inset: 0;
-  background: rgba(0, 0, 0, .4);
-  display: flex; align-items: center; justify-content: center;
-  z-index: 100;
+@media (max-width: 560px) {
+  .search { flex: 1 1 140px; width: auto; min-width: 0; }
 }
-.dialog {
-  width: 520px; background: #fff; border-radius: 10px; padding: 24px;
-  display: flex; flex-direction: column; gap: 12px;
-}
-.dialog h3 { margin: 0; }
-.hint { font-size: 12px; color: #999; margin: 0; }
-.dialog input, .dialog textarea {
-  width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 6px;
-  box-sizing: border-box; font-size: 14px; font-family: inherit; resize: vertical;
-}
-.dialog-actions { display: flex; justify-content: flex-end; gap: 10px; }
-.dialog-actions button {
-  padding: 8px 18px; border: 1px solid #ddd; background: #fff;
-  border-radius: 4px; cursor: pointer;
-}
-.dialog-actions button.primary { background: #4e79a7; color: #fff; border-color: #4e79a7; }
-.dialog-actions button:disabled { opacity: .6; cursor: not-allowed; }
 </style>

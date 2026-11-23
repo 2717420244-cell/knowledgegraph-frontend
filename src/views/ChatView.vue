@@ -1,54 +1,88 @@
 <script setup>
-import { ref, nextTick, onMounted } from 'vue'
-import { askQuestion, getHistory, clearHistory } from '@/api/chat'
-import { useAuthStore } from '@/stores/auth'
-import { useRouter } from 'vue-router'
+import { computed, nextTick, onMounted, ref } from 'vue'
+import {
+  askQuestion,
+  clearHistory,
+  deleteConversation,
+  getConversationMessages,
+  listConversations,
+  renameConversation,
+} from '@/api/chat'
+import { useUiStore } from '@/stores/ui'
 
-const router = useRouter()
-const authStore = useAuthStore()
+const ui = useUiStore()
 
-/** 每条消息：{ role: 'user'|'ai', content, paths, sources, hitEntities, loading } */
+/** 每条消息：{ role: 'user'|'ai', content, paths, chains, sources, hitEntities, loading } */
 const messages = ref([])
 const input = ref('')
+
+/** 左侧会话列表 */
+const conversations = ref([])
+const conversationsLoading = ref(false)
+/** 当前会话 id；null 表示「新对话」，第一次提问后才落库 */
+const activeId = ref(null)
+const loadingMessages = ref(false)
+
 const sending = ref(false)
-const loadingHistory = ref(false)
+const renamingId = ref(null)
+const renameText = ref('')
+const sidebarOpen = ref(false)
 
 const listRef = ref(null)
+const textareaRef = ref(null)
 
-async function send() {
-  const question = input.value.trim()
-  if (!question || sending.value) return
+/** 新对话标题：没选中会话时显示「新对话」 */
+const activeTitle = computed(() => {
+  if (activeId.value == null) return '新对话'
+  const c = conversations.value.find((x) => x.id === activeId.value)
+  return c ? c.title : '新对话'
+})
 
-  // 先把用户问题上屏
-  messages.value.push({ role: 'user', content: question })
-  input.value = ''
-  sending.value = true
-  scrollToBottom()
+const suggestions = [
+  'RAG 和微调有什么区别？',
+  '我的笔记里讲了哪些概念？',
+  '自注意力是怎么工作的？',
+]
 
-  // 占位一条"思考中"的 AI 消息
-  const aiMsg = { role: 'ai', content: '', loading: true, showPaths: false }
-  messages.value.push(aiMsg)
-  scrollToBottom()
+/** 行内改名时自动聚焦（动态插入的 input 用 autofocus 不一定生效） */
+const vFocus = {
+  mounted: (el) => el.focus(),
+}
 
+function formatTime(value) {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  if (d.toDateString() === now.toDateString()) {
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  }
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  if (d.toDateString() === yesterday.toDateString()) return '昨天'
+  return `${d.getMonth() + 1}月${d.getDate()}日`
+}
+
+function roundCount(c) {
+  const n = Number(c.messageCount) || 0
+  return Math.ceil(n / 2)
+}
+
+async function loadConversations() {
+  conversationsLoading.value = true
   try {
-    const startedAt = Date.now()
-    const res = await askQuestion(question)
-    aiMsg.content = res.answer
-    aiMsg.paths = res.paths || []
-    aiMsg.chains = res.chains || []
-    aiMsg.sources = res.sources || []
-    aiMsg.hitEntities = res.hitEntities || []
-    // 前端侧耗时，和后端日志里记的那份基本一致，用于展示
-    aiMsg.latencyMs = Date.now() - startedAt
-    // 后端明确说「图谱里没有依据」时，隐藏溯源区，避免答案看着有出处
-    aiMsg.hasEvidence = res.hasEvidence !== false
+    const rows = await listConversations()
+    conversations.value = rows || []
+    // 当前会话被删掉了（比如另一个标签页删的），回到新对话
+    if (activeId.value != null && !conversations.value.some((c) => c.id === activeId.value)) {
+      activeId.value = null
+      messages.value = []
+    }
   } catch (e) {
-    aiMsg.content = '问答失败：' + (e.message || '未知错误')
-    aiMsg.hasEvidence = false
+    ui.toast('会话列表加载失败：' + (e.message || '未知错误'), 'error')
   } finally {
-    aiMsg.loading = false
-    sending.value = false
-    scrollToBottom()
+    conversationsLoading.value = false
   }
 }
 
@@ -60,16 +94,38 @@ function scrollToBottom() {
   })
 }
 
-/**
- * 把历史记录回填成消息数组。
- * 字段刻意和实时回答对齐（paths/sources/hitEntities/hasEvidence），
- * 这样模板里一套渲染逻辑就能同时吃「刚问的」和「历史里的」。
- */
-async function loadHistory() {
-  loadingHistory.value = true
+function focusInput() {
+  nextTick(() => textareaRef.value?.focus())
+}
+
+function newChat() {
+  if (sending.value) {
+    ui.toast('正在生成回答，稍候再新建对话', 'warning')
+    return
+  }
+  activeId.value = null
+  messages.value = []
+  sidebarOpen.value = false
+  focusInput()
+}
+
+async function openConversation(c) {
+  if (sending.value) {
+    ui.toast('正在生成回答，稍候再切换对话', 'warning')
+    return
+  }
+  if (c.id === activeId.value) {
+    sidebarOpen.value = false
+    return
+  }
+  activeId.value = c.id
+  messages.value = []
+  sidebarOpen.value = false
+  loadingMessages.value = true
   try {
-    const rows = await getHistory(10)
-    messages.value = rows.flatMap((r) => [
+    const rows = await getConversationMessages(c.id)
+    // 字段刻意和实时回答对齐，模板里一套渲染逻辑通吃「刚问的」和「历史里的」
+    messages.value = (rows || []).flatMap((r) => [
       { role: 'user', content: r.question },
       {
         role: 'ai',
@@ -85,228 +141,644 @@ async function loadHistory() {
     ])
     scrollToBottom()
   } catch (e) {
-    // 历史加载失败不该挡住提问，降级成空列表
-    console.warn('问答历史加载失败：', e.message)
+    ui.toast('对话加载失败：' + (e.message || '未知错误'), 'error')
   } finally {
-    loadingHistory.value = false
+    loadingMessages.value = false
   }
 }
 
-async function handleClear() {
-  if (messages.value.length === 0 || sending.value) return
-  if (!window.confirm('清空后问答历史不可恢复，确定吗？')) return
+async function send() {
+  const question = input.value.trim()
+  if (!question || sending.value || loadingMessages.value) return
+
+  // 先把用户问题上屏
+  messages.value.push({ role: 'user', content: question })
+  input.value = ''
+  sending.value = true
+  scrollToBottom()
+
+  // 占位一条"思考中"的 AI 消息
+  const aiMsg = { role: 'ai', content: '', loading: true, showPaths: false }
+  messages.value.push(aiMsg)
+  scrollToBottom()
+
+  try {
+    const startedAt = Date.now()
+    const res = await askQuestion(question, activeId.value || undefined)
+    // 新会话：后端刚建好，记下 id 并刷新列表，标题已经取问题前 20 字
+    if (activeId.value == null && res.conversationId) {
+      activeId.value = res.conversationId
+    }
+    aiMsg.content = res.answer
+    aiMsg.paths = res.paths || []
+    aiMsg.chains = res.chains || []
+    aiMsg.sources = res.sources || []
+    aiMsg.hitEntities = res.hitEntities || []
+    // 前端侧耗时，和后端日志里记的那份基本一致，用于展示
+    aiMsg.latencyMs = Date.now() - startedAt
+    // 后端明确说「图谱里没有依据」时，隐藏溯源区，避免答案看着有出处
+    aiMsg.hasEvidence = res.hasEvidence !== false
+    await loadConversations()
+  } catch (e) {
+    aiMsg.content = '问答失败：' + (e.message || '未知错误')
+    aiMsg.hasEvidence = false
+  } finally {
+    aiMsg.loading = false
+    sending.value = false
+    scrollToBottom()
+  }
+}
+
+function useSuggestion(text) {
+  input.value = text
+  focusInput()
+}
+
+function startRename(c) {
+  renamingId.value = c.id
+  renameText.value = c.title
+}
+
+function cancelRename() {
+  renamingId.value = null
+  renameText.value = ''
+}
+
+async function commitRename(c) {
+  if (renamingId.value !== c.id) return
+  const title = renameText.value.trim()
+  cancelRename()
+  if (!title || title === c.title) return
+  try {
+    await renameConversation(c.id, title)
+    c.title = title
+    ui.toast('已重命名', 'success')
+  } catch (e) {
+    ui.toast('重命名失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+async function removeConversation(c) {
+  if (sending.value) {
+    ui.toast('正在生成回答，稍候再删除对话', 'warning')
+    return
+  }
+  const ok = await ui.confirm({
+    title: '删除对话',
+    message: `删除「${c.title}」及其全部问答？删除后不可恢复。`,
+    confirmText: '删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await deleteConversation(c.id)
+    conversations.value = conversations.value.filter((x) => x.id !== c.id)
+    if (activeId.value === c.id) {
+      const next = conversations.value[0]
+      if (next) {
+        await openConversation(next)
+      } else {
+        activeId.value = null
+        messages.value = []
+      }
+    }
+    ui.toast('已删除对话', 'success')
+  } catch (e) {
+    ui.toast('删除失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+async function clearAll() {
+  if (sending.value) {
+    ui.toast('正在生成回答，稍候再清空', 'warning')
+    return
+  }
+  const ok = await ui.confirm({
+    title: '清空全部历史',
+    message: '会删除所有会话和问答记录，删除后不可恢复。确定继续吗？',
+    confirmText: '清空全部',
+    danger: true,
+  })
+  if (!ok) return
   try {
     await clearHistory()
+    conversations.value = []
+    activeId.value = null
     messages.value = []
+    ui.toast('历史对话已清空', 'success')
   } catch (e) {
-    window.alert('清空失败：' + (e.message || '未知错误'))
+    ui.toast('清空失败：' + (e.message || '未知错误'), 'error')
   }
 }
 
-onMounted(loadHistory)
-
-function handleLogout() {
-  authStore.logout()
-  router.push('/login')
-}
+onMounted(async () => {
+  await loadConversations()
+  const first = conversations.value[0]
+  if (first) {
+    await openConversation(first)
+  }
+  focusInput()
+})
 </script>
 
 <template>
   <div class="chat-page">
-    <header>
-      <h2>知识问答</h2>
-      <span class="sub">基于你的知识图谱回答</span>
-      <span class="user">欢迎，{{ authStore.username }}</span>
-      <button @click="router.push('/graph')">图谱</button>
-      <button @click="router.push('/notes')">笔记</button>
-      <button @click="router.push('/dashboard')">统计</button>
-      <button @click="router.push('/settings')">设置</button>
-      <button :disabled="messages.length === 0 || sending" @click="handleClear">清空对话</button>
-      <button @click="handleLogout">退出</button>
-    </header>
+    <!-- 左侧会话列表 -->
+    <aside class="conv-sidebar" :class="{ open: sidebarOpen }" aria-label="历史对话">
+      <div class="sidebar-head">
+        <button class="btn primary new-chat" @click="newChat">＋ 新对话</button>
+      </div>
 
-    <div class="msg-list" ref="listRef">
-      <p v-if="messages.length === 0 && !loadingHistory" class="empty">
-        试着问：「RAG 和微调有什么区别？」
-      </p>
-      <p v-if="loadingHistory" class="empty">正在加载历史对话...</p>
+      <div class="conv-list">
+        <p v-if="conversationsLoading && conversations.length === 0" class="conv-empty">
+          正在加载会话...
+        </p>
+        <p v-else-if="conversations.length === 0" class="conv-empty">
+          还没有历史对话<br />问第一个问题就会自动保存
+        </p>
 
-      <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
-        <div class="bubble">{{ m.content }}</div>
-
-        <div v-if="m.loading" class="typing">
-          <span></span><span></span><span></span> 正在检索图谱并生成答案...
-        </div>
-
-        <!-- 查询日志里的耗时，历史记录里也有 -->
-        <div v-if="m.role === 'ai' && !m.loading && m.latencyMs" class="latency">
-          耗时 {{ (m.latencyMs / 1000).toFixed(1) }}s
-        </div>
-
-        <!-- 只有 AI 消息且拿到数据才展示依据 -->
-        <div v-if="m.role === 'ai' && !m.loading && m.hasEvidence" class="evidence">
-          <div class="ev-row">
-            <span class="ev-label">命中实体</span>
-            <span v-if="m.hitEntities.length === 0" class="muted">无</span>
-            <span v-for="e in m.hitEntities" :key="e" class="chip">{{ e }}</span>
-          </div>
-
-          <div class="ev-row">
-            <span class="ev-label">引用来源</span>
-            <span v-if="m.sources.length === 0" class="muted">未找到相关笔记</span>
-            <span v-for="s in m.sources" :key="s.noteId" class="chip source">
-              《{{ s.noteTitle }}》
-            </span>
-          </div>
-
-          <!-- 命中的原文片段：没有向量检索，就把命中实体定位到具体句子 -->
-          <div v-if="m.sources.some(s => s.snippet)" class="ev-snippets">
-            <div v-for="s in m.sources.filter(s => s.snippet)" :key="'snip-' + s.noteId" class="snippet">
-              <div class="snippet-head">
-                <span class="snippet-title">《{{ s.noteTitle }}》</span>
-                <span v-if="s.score > 0" class="snippet-score">匹配度 {{ s.score.toFixed(2) }}</span>
-                <span v-for="e in s.matchedEntities" :key="e" class="chip mini">{{ e }}</span>
-              </div>
-              <blockquote class="snippet-text">{{ s.snippet }}</blockquote>
+        <div
+            v-for="c in conversations"
+            :key="c.id"
+            class="conv-item"
+            :class="{ active: c.id === activeId }"
+        >
+          <template v-if="renamingId === c.id">
+            <input
+                v-focus
+                v-model="renameText"
+                class="rename-input"
+                maxlength="128"
+                aria-label="会话标题"
+                @keydown.enter.prevent="commitRename(c)"
+                @keydown.esc.prevent="cancelRename()"
+                @blur="commitRename(c)"
+            />
+          </template>
+          <template v-else>
+            <button class="conv-main" :title="c.title" @click="openConversation(c)">
+              <span class="conv-title">{{ c.title }}</span>
+              <span class="conv-meta">
+                {{ formatTime(c.updatedAt) }} · {{ roundCount(c) }} 轮
+              </span>
+            </button>
+            <div class="conv-acts">
+              <button class="conv-act" title="重命名" aria-label="重命名会话" @click.stop="startRename(c)">
+                改名
+              </button>
+              <button class="conv-act danger" title="删除" aria-label="删除会话" @click.stop="removeConversation(c)">
+                删除
+              </button>
             </div>
-          </div>
-
-          <div class="ev-toggle" @click="m.showPaths = !m.showPaths">
-            {{ m.showPaths ? '收起' : '展开' }}图谱依据（{{
-              m.chains && m.chains.length
-                ? m.chains.length + ' 条链路 / ' + m.paths.length + ' 条关系'
-                : m.paths.length + ' 条关系'
-            }}）
-          </div>
-
-          <ul v-if="m.showPaths" class="paths">
-            <template v-if="m.chains && m.chains.length">
-              <li v-for="(c, j) in m.chains" :key="'chain-' + j" class="chain">
-                <template v-for="(n, k) in c.nodes" :key="'n-' + k">
-                  <b>{{ n }}</b>
-                  <span v-if="k < c.edges.length" class="rel">→ {{ c.edges[k].relation }} →</span>
-                </template>
-              </li>
-            </template>
-            <template v-else>
-              <li v-for="(p, j) in m.paths" :key="j">
-                <b>{{ p.source }}</b>
-                <span class="rel">{{ p.relation }}</span>
-                <b>{{ p.target }}</b>
-              </li>
-            </template>
-          </ul>
+          </template>
         </div>
       </div>
-    </div>
 
-    <div class="composer">
-      <textarea
-          v-model="input"
-          rows="2"
-          placeholder="输入问题，回车发送（Shift + 回车换行）"
-          @keydown.enter.exact.prevent="send"
-      ></textarea>
-      <button class="send" :disabled="sending" @click="send">
-        {{ sending ? '生成中...' : '发送' }}
-      </button>
+      <div class="sidebar-foot">
+        <button
+            class="link-btn"
+            :disabled="conversations.length === 0 || sending"
+            @click="clearAll"
+        >
+          清空全部历史
+        </button>
+      </div>
+    </aside>
+
+    <div v-if="sidebarOpen" class="sidebar-mask" @click="sidebarOpen = false"></div>
+
+    <!-- 右侧对话区 -->
+    <div class="chat-main">
+      <div class="page-bar">
+        <h2 :title="activeTitle">{{ activeTitle }}</h2>
+        <span class="sub">基于你的知识图谱回答</span>
+        <span class="spacer"></span>
+        <button class="btn menu-btn" @click="sidebarOpen = !sidebarOpen">
+          {{ sidebarOpen ? '收起历史' : '历史对话' }}
+        </button>
+      </div>
+
+      <div ref="listRef" class="msg-list" role="log" aria-live="polite">
+        <div v-if="messages.length === 0 && !loadingMessages" class="empty-state">
+          <p class="empty-title">开始一段新对话</p>
+          <p class="empty-hint">
+            问题会先在知识图谱里找依据再回答；图谱里找不到依据时会直接告诉你，不会瞎编。
+          </p>
+          <div class="suggestions">
+            <button
+                v-for="q in suggestions"
+                :key="q"
+                class="suggestion"
+                @click="useSuggestion(q)"
+            >
+              {{ q }}
+            </button>
+          </div>
+        </div>
+        <p v-if="loadingMessages" class="empty">正在加载对话...</p>
+
+        <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
+          <div class="bubble">{{ m.content }}</div>
+
+          <div v-if="m.loading" class="typing">
+            <span></span><span></span><span></span> 正在检索图谱并生成答案...
+          </div>
+
+          <!-- 查询日志里的耗时，历史记录里也有 -->
+          <div v-if="m.role === 'ai' && !m.loading && m.latencyMs" class="latency">
+            耗时 {{ (m.latencyMs / 1000).toFixed(1) }}s
+          </div>
+
+          <!-- 只有 AI 消息且拿到数据才展示依据 -->
+          <div v-if="m.role === 'ai' && !m.loading && m.hasEvidence" class="evidence">
+            <div class="ev-row">
+              <span class="ev-label">命中实体</span>
+              <span v-if="m.hitEntities.length === 0" class="muted">无</span>
+              <span v-for="e in m.hitEntities" :key="e" class="chip">{{ e }}</span>
+            </div>
+
+            <div class="ev-row">
+              <span class="ev-label">引用来源</span>
+              <span v-if="m.sources.length === 0" class="muted">未找到相关笔记</span>
+              <span v-for="s in m.sources" :key="s.noteId" class="chip source">
+                《{{ s.noteTitle }}》
+              </span>
+            </div>
+
+            <!-- 命中的原文片段：没有向量检索，就把命中实体定位到具体句子 -->
+            <div v-if="m.sources.some(s => s.snippet)" class="ev-snippets">
+              <div v-for="s in m.sources.filter(s => s.snippet)" :key="'snip-' + s.noteId" class="snippet">
+                <div class="snippet-head">
+                  <span class="snippet-title">《{{ s.noteTitle }}》</span>
+                  <span v-if="s.score > 0" class="snippet-score">匹配度 {{ s.score.toFixed(2) }}</span>
+                  <span v-for="e in s.matchedEntities" :key="e" class="chip mini">{{ e }}</span>
+                </div>
+                <blockquote class="snippet-text">{{ s.snippet }}</blockquote>
+              </div>
+            </div>
+
+            <div
+                class="ev-toggle"
+                role="button"
+                tabindex="0"
+                @click="m.showPaths = !m.showPaths"
+                @keydown.enter.space.prevent="m.showPaths = !m.showPaths"
+            >
+              {{ m.showPaths ? '收起' : '展开' }}图谱依据（{{
+                m.chains && m.chains.length
+                  ? m.chains.length + ' 条链路 / ' + m.paths.length + ' 条关系'
+                  : m.paths.length + ' 条关系'
+              }}）
+            </div>
+
+            <ul v-if="m.showPaths" class="paths">
+              <template v-if="m.chains && m.chains.length">
+                <li v-for="(c, j) in m.chains" :key="'chain-' + j" class="chain">
+                  <template v-for="(n, k) in c.nodes" :key="'n-' + k">
+                    <b>{{ n }}</b>
+                    <span v-if="k < c.edges.length" class="rel">{{
+                      c.edges[k].forward === false
+                        ? '← ' + c.edges[k].relation + ' -'
+                        : '- ' + c.edges[k].relation + ' →'
+                    }}</span>
+                  </template>
+                </li>
+              </template>
+              <template v-else>
+                <li v-for="(p, j) in m.paths" :key="j">
+                  <b>{{ p.source }}</b>
+                  <span class="rel">{{ p.relation }}</span>
+                  <b>{{ p.target }}</b>
+                </li>
+              </template>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer">
+        <textarea
+            ref="textareaRef"
+            v-model="input"
+            rows="2"
+            placeholder="输入问题，回车发送（Shift + 回车换行）"
+            @keydown.enter.exact.prevent="send"
+        ></textarea>
+        <button class="send" :disabled="sending || loadingMessages" @click="send">
+          {{ sending ? '生成中...' : '发送' }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.chat-page { width: 100%; height: 100%; display: flex; flex-direction: column; }
-header {
-  height: 56px; flex-shrink: 0;
-  display: flex; align-items: center; gap: 12px;
-  padding: 0 20px; background: #2c5364; color: #fff;
+.chat-page {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
 }
-h2 { font-size: 18px; margin: 0; }
-.sub { font-size: 12px; opacity: .7; }
-.user { margin-left: auto; font-size: 13px; opacity: .85; }
-header button {
-  padding: 6px 14px; background: transparent; color: #fff;
-  border: 1px solid rgba(255,255,255,.5); border-radius: 4px; cursor: pointer;
+
+/* ---------- 左侧会话列表 ---------- */
+.conv-sidebar {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 264px;
+  background: var(--color-surface);
+  border-right: 1px solid var(--color-border);
 }
-header button:disabled { opacity: .45; cursor: not-allowed; }
+
+.sidebar-head { padding: 12px; border-bottom: 1px solid var(--color-border); }
+.new-chat { width: 100%; justify-content: center; }
+
+.conv-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.conv-empty {
+  margin: 24px 8px;
+  color: var(--color-text-faint);
+  font-size: 12px;
+  line-height: 1.8;
+  text-align: center;
+}
+
+.conv-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 0;
+  border-radius: var(--radius-sm);
+}
+.conv-item:hover { background: #f4f6f8; }
+.conv-item.active { background: #eaf0f6; }
+
+.conv-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  font-family: inherit;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.conv-title {
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-item.active .conv-title { color: var(--color-primary-dark); font-weight: 600; }
+.conv-meta { color: var(--color-text-faint); font-size: 11px; }
+
+.conv-acts { display: none; flex-shrink: 0; gap: 2px; }
+.conv-item:hover .conv-acts,
+.conv-item:focus-within .conv-acts { display: flex; }
+.conv-act {
+  padding: 3px 4px;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  background: none;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.conv-act:hover { color: var(--color-primary); background: rgba(78, 121, 167, .1); }
+.conv-act.danger:hover { color: var(--color-danger); background: var(--color-danger-bg); }
+
+.rename-input {
+  width: 100%;
+  padding: 7px 9px;
+  font-family: inherit;
+  font-size: 13px;
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+
+.sidebar-foot { padding: 10px 12px; border-top: 1px solid var(--color-border); }
+.link-btn {
+  padding: 0;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--color-text-faint);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+.link-btn:hover:not(:disabled) { color: var(--color-danger); }
+.link-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ---------- 右侧对话区 ---------- */
+.chat-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.chat-main .page-bar h2 {
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu-btn { display: none; }
 
 .msg-list {
-  flex: 1; overflow-y: auto; padding: 24px;
-  background: #fafafa; display: flex; flex-direction: column; gap: 16px;
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px;
+  background: var(--color-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
-.empty { text-align: center; color: #aaa; margin-top: 80px; }
+.empty { text-align: center; color: var(--color-text-faint); margin-top: 80px; }
+
+.empty-state {
+  max-width: 560px;
+  margin: auto;
+  padding: 24px 16px;
+  text-align: center;
+}
+.empty-title { margin: 0 0 8px; color: var(--color-text); font-size: 17px; font-weight: 600; }
+.empty-hint { margin: 0 0 20px; color: var(--color-text-muted); font-size: 13px; line-height: 1.8; }
+.suggestions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.suggestion {
+  padding: 7px 12px;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--color-primary);
+  background: var(--color-surface);
+  border: 1px solid #d7e2ee;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.suggestion:hover { background: #eef3f8; border-color: var(--color-primary); }
 
 .msg { display: flex; flex-direction: column; max-width: 76%; }
 .msg.user { align-self: flex-end; align-items: flex-end; }
 .msg.ai { align-self: flex-start; align-items: flex-start; }
 
 .bubble {
-  padding: 12px 16px; border-radius: 10px; font-size: 14px; line-height: 1.7;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.7;
+  border-radius: 10px;
   white-space: pre-wrap;      /* 关键：保留 answer 里的 \n 换行 */
   word-break: break-word;
 }
-.msg.user .bubble { background: #4e79a7; color: #fff; }
-.msg.ai .bubble { background: #fff; border: 1px solid #e5e5e5; }
+.msg.user .bubble { color: #fff; background: var(--color-primary); }
+.msg.ai .bubble { background: #fff; border: 1px solid var(--color-border); }
 
-.typing { font-size: 12px; color: #999; margin-top: 6px; }
-.latency { font-size: 11px; color: #aaa; margin-top: 4px; }
+.typing { font-size: 12px; color: var(--color-text-muted); margin-top: 6px; }
+.latency { font-size: 11px; color: var(--color-text-faint); margin-top: 4px; }
 .typing span {
-  display: inline-block; width: 5px; height: 5px; margin-right: 2px;
-  background: #bbb; border-radius: 50%; animation: blink 1.2s infinite;
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 2px;
+  background: #bbb;
+  border-radius: 50%;
+  animation: blink 1.2s infinite;
 }
 .typing span:nth-child(2) { animation-delay: .2s; }
 .typing span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 0%, 60%, 100% { opacity: .3; } 30% { opacity: 1; } }
 
 .evidence {
-  margin-top: 8px; padding: 10px 14px;
-  background: #fff; border: 1px solid #eee; border-radius: 8px;
-  font-size: 12px; width: 100%; box-sizing: border-box;
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 14px;
+  font-size: 12px;
+  background: #fff;
+  border: 1px solid #eee;
+  border-radius: 8px;
 }
 .ev-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
-.ev-label { color: #999; margin-right: 4px; }
+.ev-label { color: var(--color-text-faint); margin-right: 4px; }
 .muted { color: #bbb; }
 .chip {
-  padding: 2px 8px; background: #eef2f5; border-radius: 10px; color: #555;
+  padding: 2px 8px;
+  color: #555;
+  background: #eef2f5;
+  border-radius: 10px;
 }
-.chip.source { background: #fff3d6; color: #96680f; }
+.chip.source { color: #96680f; background: #fff3d6; }
 .chip.mini { padding: 0 6px; font-size: 11px; }
 
 .ev-snippets { margin: 6px 0 8px; display: flex; flex-direction: column; gap: 8px; }
 .snippet {
-  padding: 8px 10px; background: #fffdf7;
-  border-left: 3px solid #f0c36d; border-radius: 4px;
+  padding: 8px 10px;
+  background: #fffdf7;
+  border-left: 3px solid #f0c36d;
+  border-radius: var(--radius-sm);
 }
 .snippet-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
 .snippet-title { color: #96680f; font-weight: 600; }
-.snippet-score { color: #4e79a7; font-size: 11px; }
+.snippet-score { color: var(--color-primary); font-size: 11px; }
 .snippet-text {
-  margin: 0; color: #555; line-height: 1.7;
-  white-space: pre-wrap; word-break: break-word;
+  margin: 0;
+  color: #555;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
-.ev-toggle { color: #4e79a7; cursor: pointer; margin-top: 4px; }
+.ev-toggle { margin-top: 4px; color: var(--color-primary); cursor: pointer; user-select: none; }
+.ev-toggle:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; border-radius: 2px; }
 .paths { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
 .paths li { padding: 4px 0; border-bottom: 1px solid #f5f5f5; color: #666; }
 .paths .rel {
-  display: inline-block; margin: 0 6px; padding: 1px 6px;
-  background: #e8f0fe; color: #3b6ea5; border-radius: 3px; font-size: 11px;
+  display: inline-block;
+  margin: 0 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: #3b6ea5;
+  background: #e8f0fe;
+  border-radius: 3px;
 }
 .paths .chain { line-height: 1.9; }
 .paths .chain b { color: #333; }
 
 .composer {
-  flex-shrink: 0; display: flex; gap: 10px; padding: 14px 20px;
-  border-top: 1px solid #e5e5e5; background: #fff;
+  flex-shrink: 0;
+  display: flex;
+  gap: 10px;
+  padding: 14px 20px;
+  background: #fff;
+  border-top: 1px solid var(--color-border);
 }
 .composer textarea {
-  flex: 1; padding: 10px; border: 1px solid #ddd; border-radius: 6px;
-  font-size: 14px; font-family: inherit; resize: none; outline: none;
+  flex: 1;
+  padding: 10px;
+  font-family: inherit;
+  font-size: 14px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 6px;
+  outline: none;
+  resize: none;
 }
-.composer textarea:focus { border-color: #4e79a7; }
+.composer textarea:focus {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(78, 121, 167, .12);
+}
 .send {
-  padding: 0 24px; background: #4e79a7; color: #fff; border: none;
-  border-radius: 6px; cursor: pointer; font-size: 14px;
+  padding: 0 24px;
+  font-family: inherit;
+  font-size: 14px;
+  color: #fff;
+  background: var(--color-primary);
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
 }
+.send:hover:not(:disabled) { background: var(--color-primary-hover); }
 .send:disabled { opacity: .6; cursor: not-allowed; }
+
+@media (max-width: 720px) {
+  .msg-list { padding: 16px 12px; }
+  .msg { max-width: 92%; }
+  .composer { padding: 10px 12px; }
+  .send { padding: 0 16px; }
+}
+
+/* 窄屏把会话列表收成抽屉，避免和消息抢宽度 */
+@media (max-width: 900px) {
+  .conv-sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    width: min(280px, 86%);
+    transform: translateX(-100%);
+    transition: transform .18s ease;
+    box-shadow: var(--shadow-lg);
+  }
+  .conv-sidebar.open { transform: translateX(0); }
+  .sidebar-mask {
+    position: absolute;
+    inset: 0;
+    z-index: 15;
+    background: rgba(15, 23, 32, .35);
+  }
+  .menu-btn { display: inline-flex; }
+  .chat-main .page-bar h2 { max-width: 14ch; }
+}
 </style>

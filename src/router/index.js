@@ -1,19 +1,50 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import LoginView from '@/views/LoginView.vue'
-import GraphView from '@/views/GraphView.vue'
-import ChatView from '@/views/ChatView.vue'
-import NotesView from '@/views/NotesView.vue'
-import DashboardView from '@/views/DashboardView.vue'
-import SettingsView from '@/views/SettingsView.vue'
 
+// 路由懒加载：首屏只下载登录页，进入各功能页时再按需加载
 const routes = [
-  { path: '/login', component: LoginView },
-  { path: '/graph', component: GraphView, meta: { requiresAuth: true } },
-  { path: '/notes', component: NotesView, meta: { requiresAuth: true } },
-  { path: '/chat',  component: ChatView,  meta: { requiresAuth: true } },
-  { path: '/dashboard', component: DashboardView, meta: { requiresAuth: true } },
-  { path: '/settings', component: SettingsView, meta: { requiresAuth: true } },
-  { path: '/', redirect: '/graph' }
+  {
+    path: '/login',
+    name: 'login',
+    component: () => import('@/views/LoginView.vue'),
+    meta: { public: true }
+  },
+  {
+    path: '/graph',
+    name: 'graph',
+    component: () => import('@/views/GraphView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/notes',
+    name: 'notes',
+    component: () => import('@/views/NotesView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/chat',
+    name: 'chat',
+    component: () => import('@/views/ChatView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/dashboard',
+    name: 'dashboard',
+    component: () => import('@/views/DashboardView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/settings',
+    name: 'settings',
+    component: () => import('@/views/SettingsView.vue'),
+    meta: { requiresAuth: true }
+  },
+  { path: '/', redirect: '/graph' },
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'not-found',
+    component: () => import('@/views/NotFoundView.vue'),
+    meta: { public: true }
+  }
 ]
 
 const router = createRouter({
@@ -22,15 +53,11 @@ const router = createRouter({
 })
 
 // 全局前置守卫：没登录就踢回登录页
-router.beforeEach((to, from, next) => {
+router.beforeEach((to) => {
   const token = localStorage.getItem('token')
-  if (to.meta.requiresAuth && !token) {
-    next('/login')
-  } else if (to.path === '/login' && token) {
-    next('/graph')
-  } else {
-    next()
-  }
+  if (to.meta.requiresAuth && !token) return '/login'
+  if (to.path === '/login' && token) return '/graph'
+  return true
 })
 
 export default router

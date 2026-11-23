@@ -1,46 +1,68 @@
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
-import * as echarts from 'echarts'
+import { nextTick, ref, onMounted, onUnmounted } from 'vue'
+// 按需引入 echarts：只要饼图 + 柱状图，避免把整个 echarts 打进包里（整包约 1 MB）
+import * as echarts from 'echarts/core'
+import { PieChart, BarChart } from 'echarts/charts'
+import { TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import { getStats } from '@/api/graph'
-import { useAuthStore } from '@/stores/auth'
-import { useRouter } from 'vue-router'
+import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
 
-const router = useRouter()
-const authStore = useAuthStore()
+echarts.use([PieChart, BarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, CanvasRenderer])
 
 const loading = ref(false)
 const errorMsg = ref('')
 const stats = ref(null)
 
-// 四个图表实例
+const labelRef = ref(null)
+const relationRef = ref(null)
+const topNodeRef = ref(null)
+
+// 图表实例
 let labelChart = null
 let relationChart = null
 let topNodeChart = null
+let resizeTimer = null
 
-// 图例颜色（与 GraphView 保持一致）
-const LABEL_COLORS = {
-  Concept: '#4e79a7',
-  Document: '#f28e2b',
-  Person: '#e15759',
-  Event: '#76b7b2'
-}
-const FALLBACK_COLOR = '#999'
-
-onMounted(() => loadStats())
+onMounted(() => {
+  loadStats()
+  window.addEventListener('resize', handleWindowResize)
+})
 
 onUnmounted(() => {
   // 销毁 echarts 实例，防止内存泄漏
+  disposeCharts()
+  window.removeEventListener('resize', handleWindowResize)
+  clearTimeout(resizeTimer)
+})
+
+function disposeCharts() {
   labelChart?.dispose()
   relationChart?.dispose()
   topNodeChart?.dispose()
-})
+  labelChart = null
+  relationChart = null
+  topNodeChart = null
+}
+
+/** 窗口变化后等布局稳定再重绘，避免拖动窗口时每像素都 resize 一次 */
+function handleWindowResize() {
+  clearTimeout(resizeTimer)
+  resizeTimer = setTimeout(() => {
+    labelChart?.resize()
+    relationChart?.resize()
+    topNodeChart?.resize()
+  }, 150)
+}
 
 async function loadStats() {
   loading.value = true
   errorMsg.value = ''
   try {
     stats.value = await getStats()
-    await nextTickRender()
+    // 等 v-if 的图表容器真正插入 DOM 后再 init，否则拿到的是 null
+    await nextTick()
+    renderCharts()
   } catch (e) {
     errorMsg.value = e.message || '加载统计失败'
   } finally {
@@ -48,19 +70,8 @@ async function loadStats() {
   }
 }
 
-async function nextTickRender() {
-  await nextTickImpl()
-  renderCharts()
-}
-
-// 轻量 nextTick（避免额外 import 顺序问题）
-async function nextTickImpl() {
-  return new Promise(resolve => setTimeout(resolve, 0))
-}
-
 function renderCharts() {
   if (!stats.value) return
-
   renderLabelPie()
   renderRelationBar()
   renderTopNodesBar()
@@ -68,9 +79,11 @@ function renderCharts() {
 
 /** 实体类型饼图 */
 function renderLabelPie() {
-  const el = document.querySelector('.chart-label')
+  const el = labelRef.value
   if (!el) return
+  labelChart?.dispose()
   labelChart = echarts.init(el)
+
   const data = (stats.value.labelStats || []).map(item => ({
     name: item.label,
     value: item.count,
@@ -94,9 +107,11 @@ function renderLabelPie() {
 
 /** 关系类型柱状图 */
 function renderRelationBar() {
-  const el = document.querySelector('.chart-relation')
+  const el = relationRef.value
   if (!el) return
+  relationChart?.dispose()
   relationChart = echarts.init(el)
+
   const relations = (stats.value.relationStats || []).map(i => i.relation)
   const counts = (stats.value.relationStats || []).map(i => i.count)
   relationChart.setOption({
@@ -120,9 +135,11 @@ function renderRelationBar() {
 
 /** 度数 TOP10 条形图 */
 function renderTopNodesBar() {
-  const el = document.querySelector('.chart-topnodes')
+  const el = topNodeRef.value
   if (!el) return
+  topNodeChart?.dispose()
   topNodeChart = echarts.init(el)
+
   // 倒序放 y 轴，度数最大的排最上面
   const nodes = [...(stats.value.topNodes || [])].reverse()
   const names = nodes.map(n => n.name)
@@ -155,11 +172,6 @@ function renderTopNodesBar() {
   })
 }
 
-function handleLogout() {
-  authStore.logout()
-  router.push('/login')
-}
-
 /** 重新加载 */
 function refresh() {
   loadStats()
@@ -168,16 +180,12 @@ function refresh() {
 
 <template>
   <div class="dashboard-page">
-    <header>
+    <div class="page-bar">
       <h2>统计面板</h2>
-      <span class="user">欢迎，{{ authStore.username }}</span>
-      <button @click="router.push('/graph')">图谱</button>
-      <button @click="router.push('/notes')">笔记</button>
-      <button @click="router.push('/chat')">问答</button>
-      <button @click="router.push('/settings')">设置</button>
-      <button class="primary-btn" @click="refresh" :disabled="loading">刷新</button>
-      <button @click="handleLogout">退出</button>
-    </header>
+      <span class="sub">图谱规模与分布</span>
+      <span class="spacer"></span>
+      <button class="btn" :disabled="loading" @click="refresh">刷新</button>
+    </div>
 
     <p v-if="loading" class="tip">加载中...</p>
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
@@ -199,7 +207,7 @@ function refresh() {
           <div class="hint">孤立节点 = 知识断层，建议补笔记把它们连起来</div>
         </div>
         <div class="card">
-          <div class="num">{{ stats.topNodes?.length ? stats.topNodes[0].degree : 0 }}</div>
+          <div class="num">{{ stats.topNodes?.[0]?.degree ?? 0 }}</div>
           <div class="name">最高节点度数</div>
         </div>
       </div>
@@ -207,13 +215,13 @@ function refresh() {
       <!-- 图表区 -->
       <div class="charts">
         <div class="chart-box">
-          <div class="chart chart-label"></div>
+          <div ref="labelRef" class="chart"></div>
         </div>
         <div class="chart-box">
-          <div class="chart chart-relation"></div>
+          <div ref="relationRef" class="chart"></div>
         </div>
         <div class="chart-box wide">
-          <div class="chart chart-topnodes"></div>
+          <div ref="topNodeRef" class="chart"></div>
         </div>
       </div>
     </template>
@@ -229,34 +237,8 @@ function refresh() {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
-  background: #fafafa;
+  background: var(--color-bg);
 }
-header {
-  height: 56px;
-  flex-shresh: 0;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 20px;
-  background: #2c5364;
-  color: #fff;
-}
-h2 { font-size: 18px; margin: 0; }
-.user { margin-left: auto; font-size: 13px; opacity: .85; }
-header button {
-  padding: 6px 14px;
-  background: transparent;
-  color: #fff;
-  border: 1px solid rgba(255,255,255,.5);
-  border-radius: 4px;
-  cursor: pointer;
-}
-header button.primary-btn { background: #4e79a7; border-color: #4e79a7; }
-header button:disabled { opacity: .6; cursor: not-allowed; }
-
-.tip { padding: 12px 20px; font-size: 13px; color: #666; }
-.error { color: #e74c3c; }
 
 .cards {
   display: flex;
@@ -265,17 +247,17 @@ header button:disabled { opacity: .6; cursor: not-allowed; }
 }
 .card {
   flex: 1;
-  background: #fff;
-  border: 1px solid #e5e5e5;
-  border-radius: 8px;
   padding: 16px 20px;
   text-align: center;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
 }
-.card .num { font-size: 32px; font-weight: 700; color: #2c5364; }
-.card .name { font-size: 13px; color: #888; margin-top: 4px; }
-.card.isolated { border-color: #f0b27a; background: #fdf6ec; }
+.card .num { font-size: 32px; font-weight: 700; color: var(--color-primary-dark); }
+.card .name { margin-top: 4px; font-size: 13px; color: var(--color-text-muted); }
+.card.isolated { background: #fdf6ec; border-color: #f0b27a; }
 .card.isolated .num { color: #ca7728; }
-.card .hint { font-size: 11px; color: #b58850; margin-top: 6px; }
+.card .hint { margin-top: 6px; font-size: 11px; color: #b58850; }
 
 .charts {
   display: flex;
@@ -285,12 +267,23 @@ header button:disabled { opacity: .6; cursor: not-allowed; }
 }
 .chart-box {
   width: calc(50% - 8px);
-  background: #fff;
-  border: 1px solid #e5e5e5;
-  border-radius: 8px;
   padding: 12px;
-  box-sizing: border-box;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
 }
 .chart-box.wide { width: 100%; }
 .chart { width: 100%; height: 320px; }
+
+@media (max-width: 900px) {
+  .cards { flex-wrap: wrap; }
+  .card { flex: 1 1 calc(50% - 8px); min-width: 150px; }
+  .chart-box { width: 100%; }
+}
+@media (max-width: 560px) {
+  .cards { padding: 12px 12px 0; gap: 10px; }
+  .card { flex-basis: 100%; }
+  .charts { padding: 12px; }
+  .chart { height: 260px; }
+}
 </style>
