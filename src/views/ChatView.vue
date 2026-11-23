@@ -174,6 +174,9 @@ async function send() {
     aiMsg.chains = res.chains || []
     aiMsg.sources = res.sources || []
     aiMsg.hitEntities = res.hitEntities || []
+    // 是否用上了同一会话的上文：用于在答案下标注「结合上文」，
+    // 避免用户以为这个回答完全由本轮图谱依据支撑
+    aiMsg.usedHistory = res.usedHistory === true
     // 前端侧耗时，和后端日志里记的那份基本一致，用于展示
     aiMsg.latencyMs = Date.now() - startedAt
     // 后端明确说「图谱里没有依据」时，隐藏溯源区，避免答案看着有出处
@@ -385,8 +388,11 @@ onMounted(async () => {
           </div>
 
           <!-- 查询日志里的耗时，历史记录里也有 -->
-          <div v-if="m.role === 'ai' && !m.loading && m.latencyMs" class="latency">
-            耗时 {{ (m.latencyMs / 1000).toFixed(1) }}s
+          <div v-if="m.role === 'ai' && !m.loading" class="meta-line">
+            <span v-if="m.usedHistory" class="history-tag">结合上文</span>
+            <span v-if="m.latencyMs" class="latency">
+              耗时 {{ (m.latencyMs / 1000).toFixed(1) }}s
+            </span>
           </div>
 
           <!-- 只有 AI 消息且拿到数据才展示依据 -->
@@ -648,6 +654,12 @@ onMounted(async () => {
 
 .typing { font-size: 12px; color: var(--color-text-muted); margin-top: 6px; }
 .latency { font-size: 11px; color: var(--color-text-faint); margin-top: 4px; }
+.meta-line { display: flex; align-items: center; gap: 8px; }
+.meta-line .latency { margin-top: 4px; }
+.history-tag {
+  font-size: 10px; color: #8a5a00; background: #fff7e6; border: 1px solid #ffe0a3;
+  border-radius: 10px; padding: 1px 8px; margin-top: 4px;
+}
 .typing span {
   display: inline-block;
   width: 5px;
