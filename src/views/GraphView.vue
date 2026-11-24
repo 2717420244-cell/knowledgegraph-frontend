@@ -15,6 +15,8 @@ import {
 } from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf } from '@/constants/colors'
+import { downloadText, timestamp } from '@/utils/download'
+import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
 
 const ui = useUiStore()
@@ -384,6 +386,64 @@ async function loadOverview() {
   }
 }
 
+/* ---------------- 导出（#27，纯前端） ---------------- */
+
+/**
+ * 导出画布为 PNG。
+ *
+ * 细节（命名空间、viewBox、白底、2x 像素）都在 utils/export-image.js 里，
+ * 那边不依赖 Vue 状态，可以在浏览器里单独验证。
+ */
+async function exportGraphPng() {
+  if (!graphNodes.length || !svgRef.value) {
+    ui.toast('当前图谱为空，先加载数据再导出', 'warning')
+    return
+  }
+  try {
+    const { width, height } = await exportSvgToPng(svgRef.value, `知识图谱-${timestamp()}.png`)
+    ui.toast(`已导出 PNG（${width}×${height}）`, 'success')
+  } catch (e) {
+    ui.toast('导出 PNG 失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+/**
+ * 导出当前画布的结构化 JSON。
+ *
+ * d3 会把 source/target 从 id 改写成节点对象，直接 JSON.stringify
+ * 会得到一大坨循环引用，必须用 idOf 还原成 id。
+ */
+function exportGraphJson() {
+  if (!graphNodes.length) {
+    ui.toast('当前图谱为空，先加载数据再导出', 'warning')
+    return
+  }
+  const nodes = graphNodes.map((n) => ({
+    id: n.id,
+    name: n.name,
+    label: n.label,
+    description: n.description ?? null,
+  }))
+  const edges = graphLinks.map((e) => ({
+    source: idOf(e.source),
+    target: idOf(e.target),
+    relation: e.relation,
+  }))
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    nodeCount: nodes.length,
+    edgeCount: edges.length,
+    nodes,
+    edges,
+  }
+  downloadText(
+      `知识图谱-${timestamp()}.json`,
+      JSON.stringify(payload, null, 2),
+      'application/json;charset=utf-8',
+  )
+  ui.toast(`已导出 JSON（${nodes.length} 节点 / ${edges.length} 关系）`, 'success')
+}
+
 /**
  * 窗口尺寸变化时重排力导向图。
  * 原先 forceCenter 只在 render 时取一次画布尺寸，改窗口/切全屏后整张图会偏在一角。
@@ -618,6 +678,8 @@ function dragBehavior() {
       />
       <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
+      <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphPng">导出 PNG</button>
+      <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphJson">导出 JSON</button>
       <span class="spacer"></span>
       <span class="hint-text">单击查看详情 · 双击展开邻居 · 点连线可纠错 · 滚轮缩放</span>
     </div>

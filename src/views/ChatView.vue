@@ -9,6 +9,8 @@ import {
   renameConversation,
 } from '@/api/chat'
 import { useUiStore } from '@/stores/ui'
+import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
+import { conversationToMarkdown } from '@/utils/export-format'
 
 const ui = useUiStore()
 
@@ -67,6 +69,28 @@ function formatTime(value) {
 function roundCount(c) {
   const n = Number(c.messageCount) || 0
   return Math.ceil(n / 2)
+}
+
+/* ---------------- 导出（#27，纯前端） ---------------- */
+
+/**
+ * 导出当前会话为 Markdown。
+ *
+ * 用内存里的 messages 而不是重新请求：刚问完、还没刷新页的那几轮只有内存里有。
+ * 「全部会话」不在本次范围内（见教程 16 的已知限制）。
+ */
+function exportConversation() {
+  if (messages.value.length === 0) {
+    ui.toast('当前没有可导出的对话', 'warning')
+    return
+  }
+  const title = activeTitle.value || '新对话'
+  const rounds = messages.value.filter((m) => m.role === 'user').length
+  downloadText(
+      `${sanitizeFilename(title)}-问答记录-${timestamp()}.md`,
+      conversationToMarkdown({ title, messages: messages.value }),
+  )
+  ui.toast(`已导出 ${rounds} 轮问答`, 'success')
 }
 
 async function loadConversations() {
@@ -358,6 +382,9 @@ onMounted(async () => {
         <span class="spacer"></span>
         <button class="btn menu-btn" @click="sidebarOpen = !sidebarOpen">
           {{ sidebarOpen ? '收起历史' : '历史对话' }}
+        </button>
+        <button class="btn" :disabled="messages.length === 0" @click="exportConversation">
+          导出记录
         </button>
       </div>
 

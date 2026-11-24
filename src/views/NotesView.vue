@@ -5,6 +5,8 @@ import {
 } from '@/api/notes'
 import { importSampleNotes, SAMPLE_NOTES } from '@/api/samples'
 import ModalShell from '@/components/ModalShell.vue'
+import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
+import { noteToMarkdown, notesToMarkdown, statusText } from '@/utils/export-format'
 import { useUiStore } from '@/stores/ui'
 
 const ui = useUiStore()
@@ -38,6 +40,9 @@ const keyword = ref('')
 
 // 正在解析的笔记 id（本次会话内点击触发的，用于按钮即时禁用）
 const parsingId = ref(null)
+
+// 导出全部笔记：13 篇就是 13 次请求，要有 loading 态，否则用户会连点
+const exporting = ref(false)
 
 const dialogTitle = computed(() => (editingId.value ? '编辑笔记' : '新建笔记'))
 const searching = computed(() => !!keyword.value.trim())
@@ -85,6 +90,48 @@ async function loadNotes() {
     errorMsg.value = e.message || '加载笔记失败'
   } finally {
     loading.value = false
+  }
+}
+
+/* ---------------- 导出（纯前端，不走后端接口） ---------------- */
+
+/** 单篇导出：列表接口不返回正文，必须单独拉一次详情 */
+async function exportNote(note) {
+  try {
+    const detail = await getNote(note.id)
+    downloadText(`${sanitizeFilename(detail.title)}.md`, noteToMarkdown(detail))
+    ui.toast('已导出：' + detail.title, 'success')
+  } catch (e) {
+    ui.toast('导出失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+/** 全部导出：逐页拉到空为止，再逐篇补正文，最后合成一个文件 */
+async function exportAllNotes() {
+  if (exporting.value) return
+  exporting.value = true
+  try {
+    const rows = []
+    for (let page = 1; page <= 200; page++) {
+      const batch = await listNotes(page, 50)
+      if (!batch || batch.length === 0) break
+      rows.push(...batch)
+      if (batch.length < 50) break
+    }
+    if (rows.length === 0) {
+      ui.toast('没有可导出的笔记', 'warning')
+      return
+    }
+    const details = []
+    for (const row of rows) {
+      details.push(await getNote(row.id))
+    }
+    downloadText(`我的笔记-${timestamp()}.md`, notesToMarkdown(details))
+    ui.toast(`已导出 ${details.length} 篇笔记`, 'success')
+  } catch (e) {
+    ui.toast('导出失败：' + (e.message || '未知错误'), 'error')
+  } finally {
+    exporting.value = false
   }
 }
 
@@ -200,10 +247,6 @@ async function handleSearch() {
   } finally {
     loading.value = false
   }
-}
-
-function statusText(status) {
-  return { draft: '未解析', parsing: '解析中', parsed: '已解析', archived: '已归档' }[status] || status
 }
 
 /**
@@ -380,6 +423,9 @@ async function importFiles(files) {
           placeholder="搜索笔记标题"
           @keyup.enter="handleSearch"
       />
+      <button class="btn" :disabled="exporting || notes.length === 0" @click="exportAllNotes">
+        {{ exporting ? '导出中...' : '导出全部' }}
+      </button>
       <span class="spacer"></span>
       <span class="hint-text">解析后可抽取实体关系进入图谱</span>
     </div>
@@ -406,6 +452,7 @@ async function importFiles(files) {
             {{ isParsing(note) ? '解析中...' : '解析' }}
           </button>
           <button class="btn" @click="openEdit(note)">编辑</button>
+          <button class="btn" @click="exportNote(note)">导出</button>
           <button class="btn danger" :disabled="isParsing(note)" @click="remove(note)">删除</button>
         </div>
       </div>
