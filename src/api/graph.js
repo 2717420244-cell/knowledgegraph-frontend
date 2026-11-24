@@ -19,3 +19,25 @@ export const searchNodes = (keyword, limit = 20) =>
 /** 图谱统计 */
 export const getStats = () =>
   request.get('/graph/stats')
+
+// ==================== 人工纠错（#24） ====================
+
+/** 可选的关系类型（改类型下拉用，与后端白名单同源） */
+export const getRelations = () =>
+  request.get('/graph/relations')
+
+/** 改一条关系的类型：用 (起点, 原类型, 终点) 定位边 */
+export const updateEdge = ({ source, relation, target, newRelation }) =>
+  request.patch('/graph/edge', { source, relation, target, newRelation })
+
+/** 删一条关系 */
+export const deleteEdge = ({ source, relation, target }) =>
+  request.delete('/graph/edge', { params: { source, relation, target } })
+
+/** 删一个实体节点（连带它的所有关系） */
+export const deleteNode = (name) =>
+  request.delete('/graph/node', { params: { name } })
+
+/** 合并重复实体：把 from 合并到 to，返回重连的关系条数 */
+export const mergeNode = (from, to) =>
+  request.post('/graph/node/merge', { from, to })

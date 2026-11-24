@@ -2,7 +2,17 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import * as d3 from 'd3'
 import ModalShell from '@/components/ModalShell.vue'
-import { getOverview, getSubgraph, getNodeDetail, searchNodes } from '@/api/graph'
+import {
+  getOverview,
+  getSubgraph,
+  getNodeDetail,
+  searchNodes,
+  getRelations,
+  updateEdge,
+  deleteEdge,
+  deleteNode,
+  mergeNode
+} from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf } from '@/constants/colors'
 import { useUiStore } from '@/stores/ui'
@@ -15,12 +25,184 @@ const errorMsg = ref('')
 const graphNotice = ref('')
 const selectedNode = ref(null)
 
+// ==================== 人工纠错状态（#24）====================
+/** 当前选中的边：{ source, relation, target }，三要素即后端的边标识 */
+const selectedEdge = ref(null)
+/** 后端白名单里的关系类型，改类型下拉用 */
+const relations = ref([])
+/** 改类型的弹窗：{ source, relation, target, newRelation } | null */
+const editEdge = ref(null)
+/** 合并弹窗：{ keyword, candidates, busy, moved, error } | null；from 取当前抽屉节点 */
+const mergePanel = ref(null)
+
+async function loadRelations() {
+  try {
+    relations.value = await getRelations()
+  } catch (e) {
+    // 拉不到就先空着：下拉会没有选项，但删除、合并不受影响
+    relations.value = []
+  }
+}
+
+/** 点连线：选中并在底部浮出操作条 */
+function selectEdge(link) {
+  selectedEdge.value = {
+    source: link.source?.name ?? link.source,
+    relation: link.relation,
+    target: link.target?.name ?? link.target
+  }
+  selectedNode.value = null
+  applyEdgeSelection()
+}
+
+/** 高亮当前选中的那条边（其余恢复默认灰色） */
+function applyEdgeSelection() {
+  if (!svgRef.value) return
+  const sel = selectedEdge.value
+  d3.select(svgRef.value).selectAll('g > line')
+      .attr('stroke', l => {
+        if (!sel) return '#aaa'
+        const same = sel.relation === l.relation &&
+            sel.source === (l.source?.name ?? l.source) &&
+            sel.target === (l.target?.name ?? l.target)
+        return same ? '#e8590c' : '#aaa'
+      })
+      .attr('stroke-width', l => {
+        if (!sel) return 1.5
+        const same = sel.relation === l.relation &&
+            sel.source === (l.source?.name ?? l.source) &&
+            sel.target === (l.target?.name ?? l.target)
+        return same ? 3 : 1.5
+      })
+}
+
+function clearEdgeSelection() {
+  if (!selectedEdge.value) return
+  selectedEdge.value = null
+  applyEdgeSelection()
+}
+
+/** 抽屉里的一行邻居 → 一条边的三要素（方向跟着 nb.outgoing 走） */
+function edgeOfNeighbor(nb) {
+  const me = selectedNode.value?.name
+  return nb.outgoing
+      ? { source: me, relation: nb.relation, target: nb.otherName }
+      : { source: nb.otherName, relation: nb.relation, target: me }
+}
+
+function openEdgeEditor(edge) {
+  if (!edge) return
+  editEdge.value = { ...edge, newRelation: edge.relation }
+}
+
+async function submitEdgeEdit() {
+  const form = editEdge.value
+  if (!form || !form.newRelation) return
+  try {
+    await updateEdge(form)
+    editEdge.value = null
+    selectedEdge.value = null
+    selectedNode.value = null
+    ui.toast(`已改为 ${form.newRelation}`, 'success')
+    await loadOverview()
+  } catch (e) {
+    ui.toast('改类型失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+async function confirmDeleteEdge(edge) {
+  if (!edge) return
+  const ok = await ui.confirm({
+    title: '删除关系',
+    message: `将删除「${edge.source} -[${edge.relation}]→ ${edge.target}」。这只影响图谱，笔记原文不变。`,
+    confirmText: '删除',
+    danger: true
+  })
+  if (!ok) return
+  try {
+    await deleteEdge(edge)
+    selectedEdge.value = null
+    selectedNode.value = null
+    ui.toast('关系已删除', 'success')
+    await loadOverview()
+  } catch (e) {
+    ui.toast('删除失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+async function confirmDeleteNode() {
+  const node = selectedNode.value
+  if (!node) return
+  const ok = await ui.confirm({
+    title: '删除实体',
+    message: `将删除「${node.name}」及其 ${node.neighbors.length} 条关系。`
+        + `重新解析相关笔记会让它再被抽出来。`,
+    confirmText: '删除',
+    danger: true
+  })
+  if (!ok) return
+  try {
+    await deleteNode(node.name)
+    selectedNode.value = null
+    ui.toast('实体已删除，重新解析笔记会重新抽到它', 'success')
+    await loadOverview()
+  } catch (e) {
+    ui.toast('删除失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+function openMergePanel() {
+  if (!selectedNode.value) return
+  mergePanel.value = { keyword: '', candidates: [], busy: false, moved: 0 }
+}
+
+async function searchMergeCandidates() {
+  const panel = mergePanel.value
+  if (!panel) return
+  const kw = panel.keyword.trim()
+  if (!kw) {
+    panel.candidates = []
+    return
+  }
+  try {
+    const list = await searchNodes(kw, 10)
+    // 不能合并到自己
+    panel.candidates = (list || []).filter(n => n.name !== selectedNode.value?.name)
+  } catch (e) {
+    panel.candidates = []
+    ui.toast('搜索失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
+async function submitMerge(target) {
+  const from = selectedNode.value?.name
+  if (!from || !target) return
+  const ok = await ui.confirm({
+    title: '合并实体',
+    message: `「${from}」会合并到「${target}」，它的关系会重连到目标上，`
+        + `重复的边自动去重，合并后「${from}」不再存在。`,
+    confirmText: '合并',
+    danger: true
+  })
+  if (!ok) return
+  try {
+    const moved = await mergeNode(from, target)
+    mergePanel.value = null
+    selectedNode.value = null
+    ui.toast(`已合并到「${target}」，重连 ${moved} 条关系`, 'success')
+    await loadOverview()
+  } catch (e) {
+    ui.toast('合并失败：' + (e.message || '未知错误'), 'error')
+  }
+}
+
 async function selectNode(d) {
   // Document 等非实体节点没有 name，按 name 查详情只会拿到 404
   if (!d || !d.name) {
     ui.toast('该节点不是实体，没有详情可查', 'warning')
     return
   }
+  clearEdgeSelection()
   try {
     selectedNode.value = await getNodeDetail(d.name)
   } catch (e) {
@@ -173,6 +355,7 @@ function clearHighlight() {
 
 onMounted(async () => {
   await loadOverview()
+  loadRelations()
   observeCanvasResize()
 })
 
@@ -313,6 +496,8 @@ function drawGraph({ resetView = false } = {}) {
   svg.call(zoom)
   // 双击节点要用来下钻，必须禁掉 d3 默认的「双击放大」，否则会同时缩放
   svg.on('dblclick.zoom', null)
+  // 点空白处取消连线选中（连线自己的 click 会 stopPropagation，不会走到这里）
+  svg.on('click', () => clearEdgeSelection())
 
   // 加载全图时视角归位；下钻合并时沿用当前缩放，画面不跳
   if (resetView) {
@@ -339,6 +524,11 @@ function drawGraph({ resetView = false } = {}) {
       .attr('stroke', '#aaa')
       .attr('stroke-opacity', 0.6)
       .attr('stroke-width', 1.5)
+      .style('cursor', 'pointer')
+      .on('click', (event, d) => {
+        event.stopPropagation()
+        selectEdge(d)
+      })
 
   // ---------- 画节点 ----------
   const node = container.append('g')
@@ -358,6 +548,7 @@ function drawGraph({ resetView = false } = {}) {
         clearHighlight()
       })
       .on('click', (event, d) => {
+        event.stopPropagation()
         selectNode(d)
       })
       .on('dblclick', (event, d) => {
@@ -387,6 +578,7 @@ function drawGraph({ resetView = false } = {}) {
 
   // 新生成的 DOM 默认全亮，重画后要把图例过滤状态重新套一遍
   applyLabelFilter()
+  applyEdgeSelection()
 }
 
 /** 节点半径：度数越大画得越大 */
@@ -427,7 +619,7 @@ function dragBehavior() {
       <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
       <span class="spacer"></span>
-      <span class="hint-text">单击查看详情 · 双击展开邻居 · 滚轮缩放</span>
+      <span class="hint-text">单击查看详情 · 双击展开邻居 · 点连线可纠错 · 滚轮缩放</span>
     </div>
 
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
@@ -445,11 +637,18 @@ function dragBehavior() {
 
         <h4>关联知识点</h4>
         <ul>
-          <li v-for="(nb, i) in selectedNode.neighbors" :key="i">
-            {{ nb.outgoing ? '→' : '←' }}
-            <b>{{ nb.relation }}</b>
-            {{ nb.otherName }}
+          <li v-for="(nb, i) in selectedNode.neighbors" :key="i" class="neighbor-row">
+            <span class="neighbor-text">
+              {{ nb.outgoing ? '→' : '←' }}
+              <b>{{ nb.relation }}</b>
+              {{ nb.otherName }}
+            </span>
+            <span class="neighbor-ops">
+              <button class="mini-btn" @click="openEdgeEditor(edgeOfNeighbor(nb))">改类型</button>
+              <button class="mini-btn danger" @click="confirmDeleteEdge(edgeOfNeighbor(nb))">删除</button>
+            </span>
           </li>
+          <li v-if="!selectedNode.neighbors.length" class="empty-row">还没有关联知识点</li>
         </ul>
 
         <h4>出自笔记</h4>
@@ -457,8 +656,24 @@ function dragBehavior() {
           <li v-for="sn in selectedNode.sourceNotes" :key="sn.noteId">
             {{ sn.title }}
           </li>
+          <li v-if="!selectedNode.sourceNotes.length" class="empty-row">没有溯源笔记</li>
         </ul>
+
+        <div class="drawer-actions">
+          <button class="btn" @click="openMergePanel">合并到其他实体…</button>
+          <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
+        </div>
       </aside>
+
+      <!-- 点中连线后的操作条：三要素即后端的边标识 -->
+      <div v-if="selectedEdge" class="edge-bar">
+        <span class="edge-text">
+          {{ selectedEdge.source }} -[{{ selectedEdge.relation }}]→ {{ selectedEdge.target }}
+        </span>
+        <button class="mini-btn" @click="openEdgeEditor(selectedEdge)">改类型</button>
+        <button class="mini-btn danger" @click="confirmDeleteEdge(selectedEdge)">删除</button>
+        <button class="mini-btn" title="取消选中" @click="clearEdgeSelection">×</button>
+      </div>
 
       <div class="legend">
         <span
@@ -491,6 +706,54 @@ function dragBehavior() {
         <button class="btn primary" :disabled="creating" @click="createAndParse">
           {{ creating ? '解析中（约 10-30 秒）...' : '创建并解析' }}
         </button>
+      </template>
+    </ModalShell>
+
+    <!-- 改关系类型：选项来自后端白名单，前端不另存一份 -->
+    <ModalShell v-if="editEdge" title="修改关系类型" @close="editEdge = null">
+      <p class="dialog-hint">
+        {{ editEdge.source }} → {{ editEdge.target }}
+      </p>
+      <select v-model="editEdge.newRelation" class="relation-select">
+        <option v-for="r in relations" :key="r" :value="r">{{ r }}</option>
+      </select>
+      <template #actions>
+        <button class="btn" @click="editEdge = null">取消</button>
+        <button
+            class="btn primary"
+            :disabled="editEdge.newRelation === editEdge.relation"
+            @click="submitEdgeEdit"
+        >
+          保存
+        </button>
+      </template>
+    </ModalShell>
+
+    <!-- 合并重复实体 -->
+    <ModalShell v-if="mergePanel && selectedNode" title="合并实体" @close="mergePanel = null">
+      <p class="dialog-hint">
+        把「{{ selectedNode.name }}」合并到另一个实体：它的关系会重连过去，重复的边自动去重，
+        合并后被合并的实体不再存在。
+      </p>
+      <div class="merge-search">
+        <input
+            v-model="mergePanel.keyword"
+            placeholder="搜索目标实体名"
+            @keyup.enter="searchMergeCandidates"
+        />
+        <button class="btn" @click="searchMergeCandidates">搜索</button>
+      </div>
+      <ul class="merge-list">
+        <li v-for="c in mergePanel.candidates" :key="c.id">
+          <span>{{ c.name }} <em class="badge">{{ c.label }}</em></span>
+          <button class="mini-btn" @click="submitMerge(c.name)">合并到这里</button>
+        </li>
+        <li v-if="mergePanel.keyword && !mergePanel.candidates.length" class="empty-row">
+          没有匹配的实体
+        </li>
+      </ul>
+      <template #actions>
+        <button class="btn" @click="mergePanel = null">取消</button>
       </template>
     </ModalShell>
   </div>
@@ -623,6 +886,77 @@ function dragBehavior() {
 .drawer h4 { margin: 16px 0 8px; font-size: 13px; color: var(--color-text-muted); }
 .drawer ul { list-style: none; font-size: 13px; }
 .drawer li { padding: 5px 0; border-bottom: 1px solid #f2f2f2; }
+.drawer li.neighbor-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.neighbor-text { flex: 1; min-width: 0; word-break: break-all; }
+.neighbor-ops { display: flex; gap: 4px; flex-shrink: 0; }
+.empty-row { color: var(--color-text-faint); }
+
+.drawer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 24px;
+}
+.drawer-actions .btn { width: 100%; }
+
+/* 点中连线后的操作条：浮在画布底部中间，不挡住图例 */
+.edge-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 80%;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  background: rgba(255, 255, 255, .96);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  box-shadow: var(--shadow-sm);
+  z-index: 12;
+}
+.edge-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.mini-btn {
+  padding: 2px 8px;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  background: #f5f7fa;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mini-btn:hover { background: #eef2f7; }
+.mini-btn.danger { color: #c0392b; border-color: #f0c4be; background: #fff6f5; }
+.mini-btn.danger:hover { background: #ffeceb; }
+
+.dialog-hint { font-size: 13px; line-height: 1.6; color: var(--color-text-secondary); }
+.relation-select {
+  width: 100%;
+  margin-top: 12px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--color-text);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+}
+.merge-search { display: flex; gap: 8px; margin: 12px 0; }
+.merge-search input { flex: 1; padding: 6px 10px; font-family: inherit; font-size: 13px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-sm); }
+.merge-list { list-style: none; max-height: 220px; overflow-y: auto; }
+.merge-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; font-size: 13px; border-bottom: 1px solid #f2f2f2; }
+.merge-list .badge { margin-left: 4px; font-style: normal; }
 
 @media (max-width: 900px) {
   .search { width: 160px; }
