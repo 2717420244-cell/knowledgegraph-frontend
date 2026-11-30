@@ -8,6 +8,8 @@ import {
   listConversations,
   renameConversation,
 } from '@/api/chat'
+import { getNote } from '@/api/notes'
+import ModalShell from '@/components/ModalShell.vue'
 import { useUiStore } from '@/stores/ui'
 import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
 import { conversationToMarkdown } from '@/utils/export-format'
@@ -92,6 +94,55 @@ function exportConversation() {
   )
   ui.toast(`已导出 ${rounds} 轮问答`, 'success')
 }
+
+/** 原文查看器：点来源 chip 打开，把 snippet 在正文里高亮出来 */
+const viewer = ref(null)
+
+/**
+ * 从片段反推一个能在正文里定位到的关键词。
+ *
+ * 片段是后端从正文里截的，理论上一定是原文子串；但笔记可能被改过，
+ * 所以这里从长到短试几个前缀，全都不中才标 missing，而不是直接空手而归。
+ */
+function locatableKeyword(content, snippet) {
+  const cleaned = (snippet || '').replace(/\s+/g, ' ').replace(/^[…\s]+/, '').trim()
+  if (!cleaned) return ''
+  const lower = content.toLowerCase()
+  for (const len of [30, 20, 12, 8]) {
+    const candidate = cleaned.slice(0, len).trim()
+    if (candidate && lower.includes(candidate.toLowerCase())) return candidate
+  }
+  return ''
+}
+
+async function openSource(source) {
+  try {
+    const note = await getNote(source.noteId)
+    const content = note.content || ''
+    viewer.value = {
+      noteId: note.id,
+      title: note.title,
+      content,
+      keyword: locatableKeyword(content, source.snippet),
+    }
+  } catch (e) {
+    ui.toast('打开原文失败：' + e.message, 'error')
+  }
+}
+
+/** 把正文按关键词切成 [前, 命中, 后] 三段，只有命中那段用 <mark> 包 */
+const viewerSegments = computed(() => {
+  const v = viewer.value
+  if (!v) return []
+  if (!v.keyword) return [{ text: v.content, hit: false }]
+  const idx = v.content.toLowerCase().indexOf(v.keyword.toLowerCase())
+  if (idx < 0) return [{ text: v.content, hit: false }]
+  return [
+    { text: v.content.slice(0, idx), hit: false },
+    { text: v.content.slice(idx, idx + v.keyword.length), hit: true },
+    { text: v.content.slice(idx + v.keyword.length), hit: false },
+  ].filter((part) => part.text)
+})
 
 async function loadConversations() {
   conversationsLoading.value = true
@@ -433,9 +484,16 @@ onMounted(async () => {
             <div class="ev-row">
               <span class="ev-label">引用来源</span>
               <span v-if="m.sources.length === 0" class="muted">未找到相关笔记</span>
-              <span v-for="s in m.sources" :key="s.noteId" class="chip source">
+              <button
+                v-for="s in m.sources"
+                :key="s.noteId"
+                type="button"
+                class="chip source"
+                title="查看原文并定位片段"
+                @click="openSource(s)"
+              >
                 《{{ s.noteTitle }}》
-              </span>
+              </button>
             </div>
 
             <!-- 命中的原文片段：没有向量检索，就把命中实体定位到具体句子 -->
@@ -503,6 +561,22 @@ onMounted(async () => {
       </div>
     </div>
   </div>
+
+  <ModalShell v-if="viewer" :title="viewer.title" @close="viewer = null">
+    <p class="viewer-meta">
+      笔记 #{{ viewer.noteId }}
+      <span v-if="!viewer.keyword" class="viewer-miss">· 未能在正文中定位该片段（笔记可能已被修改）</span>
+    </p>
+    <div class="viewer-body">
+      <template v-for="(seg, i) in viewerSegments" :key="i">
+        <mark v-if="seg.hit">{{ seg.text }}</mark>
+        <span v-else>{{ seg.text }}</span>
+      </template>
+    </div>
+    <template #actions>
+      <button class="btn" type="button" @click="viewer = null">关闭</button>
+    </template>
+  </ModalShell>
 </template>
 
 <style scoped>
@@ -718,7 +792,15 @@ onMounted(async () => {
   background: #eef2f5;
   border-radius: 10px;
 }
-.chip.source { color: #96680f; background: #fff3d6; }
+.chip.source {
+  color: #96680f;
+  background: #fff3d6;
+  border: 1px solid #f0dcae;
+  font: inherit;
+  cursor: pointer;
+}
+.chip.source:hover { background: #ffe9b8; border-color: #e6c987; }
+.chip.source:active { transform: translateY(1px); }
 .chip.mini { padding: 0 6px; font-size: 11px; }
 
 .ev-snippets { margin: 6px 0 8px; display: flex; flex-direction: column; gap: 8px; }
@@ -819,5 +901,28 @@ onMounted(async () => {
   }
   .menu-btn { display: inline-flex; }
   .chat-main .page-bar h2 { max-width: 14ch; }
+}
+
+/* ---------- 原文查看器（F-15：依据可点） ---------- */
+.viewer-meta { margin: 0 0 8px; color: var(--color-text-faint); font-size: 12px; }
+.viewer-miss { color: #b26a00; }
+.viewer-body {
+  max-height: 56vh;
+  overflow: auto;
+  padding: 10px 12px;
+  background: #fafbfc;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  line-height: 1.8;
+  color: #333;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.viewer-body mark {
+  background: #fff0a8;
+  color: #7a4d00;
+  padding: 0 2px;
+  border-radius: 2px;
 }
 </style>
