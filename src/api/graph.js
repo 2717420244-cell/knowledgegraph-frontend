@@ -24,6 +24,15 @@ export const getStats = () =>
 export const getGaps = () =>
   request.get('/graph/gaps')
 
+/**
+ * 全量图导出（不截断）。
+ *
+ * 与 getOverview 的区别：overview 为了力导向渲染性能把节点截到 300，
+ * 导出要的是完整数据，所以走这个独立接口。
+ */
+export const exportGraph = () =>
+  request.get('/graph/export')
+
 // ==================== 人工纠错（#24） ====================
 
 /** 可选的关系类型（改类型下拉用，与后端白名单同源） */

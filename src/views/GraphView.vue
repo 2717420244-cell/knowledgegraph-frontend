@@ -11,7 +11,8 @@ import {
   updateEdge,
   deleteEdge,
   deleteNode,
-  mergeNode
+  mergeNode,
+  exportGraph
 } from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf } from '@/constants/colors'
@@ -408,40 +409,82 @@ async function exportGraphPng() {
 }
 
 /**
- * 导出当前画布的结构化 JSON。
+ * 导出图谱为结构化 JSON。
  *
- * d3 会把 source/target 从 id 改写成节点对象，直接 JSON.stringify
- * 会得到一大坨循环引用，必须用 idOf 还原成 id。
+ * 之前这里直接序列化 graphNodes —— 那是**画布上的数据**，最多 300 个节点，
+ * 而库里可能是 459 个。文件名却只叫「知识图谱」，等于把「视图」当「全量」交付。
+ *
+ * 现在优先调 /api/graph/export 拿全量；失败（后端没升级 / 图太大 / 断网）时
+ * 退回画布数据，但会在文件里写 scope=view 并在 toast 里说清楚，
+ * 让拿到文件的人不用猜。
+ *
+ * 注意 d3 会把 source/target 从 id 改写成节点对象，直接 JSON.stringify
+ * 会得到循环引用，所以画布分支必须用 idOf 还原。
  */
-function exportGraphJson() {
+async function exportGraphJson() {
   if (!graphNodes.length) {
     ui.toast('当前图谱为空，先加载数据再导出', 'warning')
     return
   }
-  const nodes = graphNodes.map((n) => ({
-    id: n.id,
-    name: n.name,
-    label: n.label,
-    description: n.description ?? null,
-  }))
-  const edges = graphLinks.map((e) => ({
-    source: idOf(e.source),
-    target: idOf(e.target),
-    relation: e.relation,
-  }))
-  const payload = {
-    exportedAt: new Date().toISOString(),
-    nodeCount: nodes.length,
-    edgeCount: edges.length,
-    nodes,
-    edges,
+
+  let payload
+  try {
+    const full = await exportGraph()
+    payload = {
+      exportedAt: new Date().toISOString(),
+      scope: 'full',
+      truncated: false,
+      nodeCount: full.nodes.length,
+      edgeCount: full.edges.length,
+      nodes: full.nodes.map((n) => ({
+        id: n.id,
+        name: n.name,
+        label: n.label,
+        description: n.description ?? null,
+        degree: n.degree ?? null,
+      })),
+      edges: full.edges.map((e) => ({
+        source: e.source,
+        target: e.target,
+        relation: e.relation,
+      })),
+    }
+    downloadText(
+        `知识图谱-全量-${timestamp()}.json`,
+        JSON.stringify(payload, null, 2),
+        'application/json;charset=utf-8',
+    )
+    ui.toast(`已导出全量 JSON（${payload.nodeCount} 节点 / ${payload.edgeCount} 关系）`, 'success')
+  } catch (e) {
+    // 降级：至少把当前视图交出去，但必须标注清楚这不是全量
+    const nodes = graphNodes.map((n) => ({
+      id: n.id,
+      name: n.name,
+      label: n.label,
+      description: n.description ?? null,
+    }))
+    const edges = graphLinks.map((e) => ({
+      source: idOf(e.source),
+      target: idOf(e.target),
+      relation: e.relation,
+    }))
+    payload = {
+      exportedAt: new Date().toISOString(),
+      scope: 'view',
+      truncated: true,
+      note: '全量导出接口不可用，本文件仅为当前画布视图',
+      nodeCount: nodes.length,
+      edgeCount: edges.length,
+      nodes,
+      edges,
+    }
+    downloadText(
+        `知识图谱-当前视图-${timestamp()}.json`,
+        JSON.stringify(payload, null, 2),
+        'application/json;charset=utf-8',
+    )
+    ui.toast(`全量导出失败（${e.message || '未知错误'}），已改为导出当前视图 ${nodes.length} 个节点`, 'warning', 5000)
   }
-  downloadText(
-      `知识图谱-${timestamp()}.json`,
-      JSON.stringify(payload, null, 2),
-      'application/json;charset=utf-8',
-  )
-  ui.toast(`已导出 JSON（${nodes.length} 节点 / ${edges.length} 关系）`, 'success')
 }
 
 /**
