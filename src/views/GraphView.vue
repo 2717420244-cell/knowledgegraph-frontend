@@ -746,6 +746,9 @@ function dragBehavior() {
         <button class="drawer-close" aria-label="关闭详情" @click="selectedNode = null">×</button>
         <h3>{{ selectedNode.name }}</h3>
         <span class="badge">{{ selectedNode.label }}</span>
+        <button class="open-concept" title="在独立页面查看这个概念" @click="openConceptPage(selectedNode.name)">
+          在独立页面打开 →
+        </button>
         <p class="desc">{{ selectedNode.description || '暂无描述' }}</p>
 
         <h4>关联知识点</h4>
@@ -773,7 +776,6 @@ function dragBehavior() {
         </ul>
 
         <div class="drawer-actions">
-          <button class="btn" @click="openConceptPage(selectedNode.name)">打开概念页</button>
           <button class="btn" @click="openMergePanel">合并到其他实体…</button>
           <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
         </div>
@@ -1011,12 +1013,28 @@ function dragBehavior() {
 .empty-row { color: var(--color-text-faint); }
 
 .drawer-actions {
+  position: sticky;
+  bottom: -20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 24px;
+  padding: 12px 0 4px;
+  background: var(--color-surface);
 }
 .drawer-actions .btn { width: 100%; }
+
+.open-concept {
+  display: inline-block;
+  margin: 2px 0 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--color-primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.open-concept:hover { text-decoration: underline; }
 
 /* 点中连线后的操作条：浮在画布底部中间，不挡住图例 */
 .edge-bar {
