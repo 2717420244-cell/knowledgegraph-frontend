@@ -5,7 +5,7 @@ import * as echarts from 'echarts/core'
 import { PieChart, BarChart } from 'echarts/charts'
 import { TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { getStats } from '@/api/graph'
+import { getStats, getGaps } from '@/api/graph'
 import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
 
 echarts.use([PieChart, BarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, CanvasRenderer])
@@ -13,6 +13,11 @@ echarts.use([PieChart, BarChart, TitleComponent, TooltipComponent, GridComponent
 const loading = ref(false)
 const errorMsg = ref('')
 const stats = ref(null)
+
+/** 知识缺口（断层诊断）：与 stats 分开加载，图算失败不该让整页白屏 */
+const gaps = ref(null)
+const gapsLoading = ref(false)
+const gapsError = ref('')
 
 const labelRef = ref(null)
 const relationRef = ref(null)
@@ -26,6 +31,7 @@ let resizeTimer = null
 
 onMounted(() => {
   loadStats()
+  loadGaps()
   window.addEventListener('resize', handleWindowResize)
 })
 
@@ -175,6 +181,20 @@ function renderTopNodesBar() {
 /** 重新加载 */
 function refresh() {
   loadStats()
+  loadGaps()
+}
+
+/** 知识缺口。四类都是后端按图结构算出来的，前端只负责展示。 */
+async function loadGaps() {
+  gapsLoading.value = true
+  gapsError.value = ''
+  try {
+    gaps.value = await getGaps()
+  } catch (e) {
+    gapsError.value = e.message || '加载知识缺口失败'
+  } finally {
+    gapsLoading.value = false
+  }
 }
 </script>
 
@@ -224,6 +244,65 @@ function refresh() {
           <div ref="topNodeRef" class="chart"></div>
         </div>
       </div>
+
+      <!-- 知识缺口：四类全部由图结构算出，不调用大模型 -->
+      <section class="gaps">
+        <div class="gaps-head">
+          <h3>知识缺口</h3>
+          <span v-if="gaps" class="gaps-sub">
+            {{ gaps.nodeCount }} 个概念 / {{ gaps.edgeCount }} 条关系 · 由图结构直接计算
+          </span>
+          <span v-if="gapsLoading" class="gaps-sub">计算中…</span>
+        </div>
+
+        <p v-if="gapsError" class="tip error">{{ gapsError }}</p>
+
+        <div v-if="gaps" class="gap-grid">
+          <div class="gap-box">
+            <div class="gap-title">悬空概念 <b>{{ gaps.isolatedTotal }}</b></div>
+            <p class="gap-desc">只连了 0—1 条线，等于「提到过但没进网络」</p>
+            <ul v-if="gaps.isolated.length">
+              <li v-for="n in gaps.isolated.slice(0, 5)" :key="'iso-' + n.name">
+                {{ n.name }}<span class="gap-meta">{{ n.degree }} 条边</span>
+              </li>
+            </ul>
+            <p v-else class="gap-ok">没有悬空概念</p>
+          </div>
+
+          <div class="gap-box">
+            <div class="gap-title">被提到却没连 <b>{{ gaps.underlinkedTotal }}</b></div>
+            <p class="gap-desc">多篇笔记都提到它，关系却很少——通常是抽取时漏了关系</p>
+            <ul v-if="gaps.underlinked.length">
+              <li v-for="n in gaps.underlinked.slice(0, 5)" :key="'under-' + n.name">
+                {{ n.name }}<span class="gap-meta">{{ n.docCount }} 篇 · {{ n.degree }} 条边</span>
+              </li>
+            </ul>
+            <p v-else class="gap-ok">没有「被反复提到却没连」的概念</p>
+          </div>
+
+          <div class="gap-box">
+            <div class="gap-title">断链关键节点 <b>{{ gaps.cutPointTotal }}</b></div>
+            <p class="gap-desc">去掉它，这块知识会裂成几片——单点风险</p>
+            <ul v-if="gaps.cutPoints.length">
+              <li v-for="n in gaps.cutPoints.slice(0, 5)" :key="'cut-' + n.name">
+                {{ n.name }}<span class="gap-meta">度数 {{ n.degree }} · 断成 {{ n.parts }} 块</span>
+              </li>
+            </ul>
+            <p v-else class="gap-ok">没有单点断链风险</p>
+          </div>
+
+          <div class="gap-box">
+            <div class="gap-title">知识碎片 <b>{{ gaps.smallComponentTotal }}</b></div>
+            <p class="gap-desc">只有 2—4 个概念抱团，还没接进主图</p>
+            <ul v-if="gaps.smallComponents.length">
+              <li v-for="(c, i) in gaps.smallComponents.slice(0, 5)" :key="'cmp-' + i">
+                {{ c.size }} 个：{{ c.names.join('、') }}
+              </li>
+            </ul>
+            <p v-else class="gap-ok">没有孤立的小块</p>
+          </div>
+        </div>
+      </section>
     </template>
 
     <p v-else-if="!loading && !errorMsg" class="tip">暂无数据</p>
@@ -275,15 +354,63 @@ function refresh() {
 .chart-box.wide { width: 100%; }
 .chart { width: 100%; height: 320px; }
 
+/* ---------- 知识缺口 ---------- */
+.gaps {
+  margin: 0 20px 20px;
+  padding: 16px 20px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+.gaps-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.gaps-head h3 { margin: 0; font-size: 15px; }
+.gaps-sub { font-size: 12px; color: var(--color-text-faint); }
+
+.gap-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.gap-box {
+  padding: 12px 14px;
+  background: #fbfcfd;
+  border: 1px solid #edf0f3;
+  border-radius: var(--radius-sm);
+}
+.gap-title { font-size: 13px; color: #333; }
+.gap-title b { margin-left: 4px; font-size: 18px; color: var(--color-primary-dark); }
+.gap-desc { margin: 6px 0 8px; font-size: 11px; line-height: 1.6; color: var(--color-text-faint); }
+.gap-box ul { margin: 0; padding: 0; list-style: none; }
+.gap-box li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  color: #444;
+  border-top: 1px dashed #eef1f4;
+}
+.gap-box li:first-child { border-top: none; }
+.gap-meta { color: #9aa4af; white-space: nowrap; }
+.gap-ok { margin: 0; font-size: 12px; color: #3f9e6a; }
+
 @media (max-width: 900px) {
   .cards { flex-wrap: wrap; }
   .card { flex: 1 1 calc(50% - 8px); min-width: 150px; }
   .chart-box { width: 100%; }
+  .gap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 560px) {
   .cards { padding: 12px 12px 0; gap: 10px; }
   .card { flex-basis: 100%; }
   .charts { padding: 12px; }
   .chart { height: 260px; }
+  .gaps { margin: 0 12px 12px; padding: 12px; }
+  .gap-grid { grid-template-columns: 1fr; }
 }
 </style>

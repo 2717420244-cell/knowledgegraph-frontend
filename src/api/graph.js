@@ -20,6 +20,10 @@ export const searchNodes = (keyword, limit = 20) =>
 export const getStats = () =>
   request.get('/graph/stats')
 
+/** 知识缺口（断层诊断）：悬空概念 / 被提到却没连 / 割点 / 知识碎片 */
+export const getGaps = () =>
+  request.get('/graph/gaps')
+
 // ==================== 人工纠错（#24） ====================
 
 /** 可选的关系类型（改类型下拉用，与后端白名单同源） */
