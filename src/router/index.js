@@ -28,6 +28,13 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    // 概念页：一个知识点的「主页」——它是什么、连向谁、出自哪些笔记
+    path: '/concepts/:name',
+    name: 'concept',
+    component: () => import('@/views/ConceptView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/chat',
     name: 'chat',
     component: () => import('@/views/ChatView.vue'),

@@ -1,0 +1,298 @@
+<script setup>
+/**
+ * 概念页 /concepts/:name —— 一个知识点的「主页」。
+ *
+ * 为什么值得单独一页：图谱是「关系」的视图，但用户脑子里记的是「一个概念」。
+ * 原来的节点详情只在图谱抽屉里、点开就关，链路是断的 ——
+ * 进不了收藏、发不了链接、读完想顺手看笔记还得绕回去。
+ *
+ * 这一页把同一个节点摊开成四块：它是什么 / 它连向谁 / 谁连向它 / 它出自哪几篇笔记。
+ * 数据全部来自既有的 GET /api/graph/node（GraphNodeDetailVO），没有新增接口。
+ */
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { getNodeDetail } from '@/api/graph'
+import { colorOf } from '@/constants/colors'
+
+const route = useRoute()
+const router = useRouter()
+
+const detail = ref(null)
+const loading = ref(true)
+const errorMsg = ref('')
+
+const conceptName = computed(() => String(route.params.name || ''))
+const outgoing = computed(() => (detail.value?.neighbors || []).filter(n => n.outgoing))
+const incoming = computed(() => (detail.value?.neighbors || []).filter(n => !n.outgoing))
+const neighborCount = computed(() => (detail.value?.neighbors || []).length)
+const isLeaf = computed(() => neighborCount.value <= 1)
+
+/** 同名概念在别处也用得上，抽成函数而不是在模板里拼字符串 */
+function conceptPath(name) {
+  return `/concepts/${encodeURIComponent(name)}`
+}
+
+function openConcept(name) {
+  if (!name || name === conceptName.value) return
+  router.push(conceptPath(name))
+}
+
+function openNote(noteId) {
+  router.push(`/notes/${noteId}`)
+}
+
+async function load() {
+  if (!conceptName.value) return
+  loading.value = true
+  errorMsg.value = ''
+  try {
+    detail.value = await getNodeDetail(conceptName.value)
+  } catch (e) {
+    detail.value = null
+    errorMsg.value = e.message || '这个概念不存在，或已被删除'
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
+watch(conceptName, load)
+</script>
+
+<template>
+  <div class="concept-page">
+    <div class="page-bar">
+      <button class="btn ghost" @click="router.push('/graph')">← 回到图谱</button>
+      <button class="btn ghost" @click="router.push('/notes')">笔记列表</button>
+    </div>
+
+    <p v-if="loading" class="tip">加载中…</p>
+
+    <div v-else-if="errorMsg" class="empty-card">
+      <p class="empty-title">没找到「{{ conceptName }}」</p>
+      <p class="empty-desc">{{ errorMsg }}</p>
+      <p class="empty-hint">
+        可能是名字写法不同（例如大小写、全半角），也可能是它还没被任何笔记抽取出来。
+        可以到<a href="#" @click.prevent="router.push('/graph')">图谱页</a>搜索一下。
+      </p>
+    </div>
+
+    <template v-else-if="detail">
+      <header class="concept-head">
+        <span class="label-dot" :style="{ background: colorOf(detail.label) }"></span>
+        <h1>{{ detail.name }}</h1>
+        <span class="label-badge">{{ detail.label }}</span>
+      </header>
+
+      <p class="concept-desc">{{ detail.description || '（图谱里没有给这个概念写描述）' }}</p>
+
+      <p v-if="isLeaf" class="leaf-hint">
+        这个概念只连了 {{ neighborCount }} 条关系 —— 在稀疏图里属于正常，但如果你觉得它本该更靠中心，
+        多半是笔记里没有把它说清楚。
+      </p>
+
+      <section class="panel">
+        <h2>它连向谁 <span class="count">{{ outgoing.length }}</span></h2>
+        <ul class="link-list">
+          <li v-for="(nb, i) in outgoing" :key="'o' + i">
+            <button class="rel-chip" @click="openConcept(nb.otherName)">{{ nb.otherName }}</button>
+            <span class="rel-line">—{{ nb.relation }}→</span>
+          </li>
+          <li v-if="!outgoing.length" class="empty-row">没有出边</li>
+        </ul>
+      </section>
+
+      <section class="panel">
+        <h2>谁连向它 <span class="count">{{ incoming.length }}</span></h2>
+        <ul class="link-list">
+          <li v-for="(nb, i) in incoming" :key="'i' + i">
+            <button class="rel-chip" @click="openConcept(nb.otherName)">{{ nb.otherName }}</button>
+            <span class="rel-line">←{{ nb.relation }}—</span>
+          </li>
+          <li v-if="!incoming.length" class="empty-row">没有入边</li>
+        </ul>
+      </section>
+
+      <section class="panel">
+        <h2>出自哪几篇笔记 <span class="count">{{ detail.sourceNotes.length }}</span></h2>
+        <ul class="note-list">
+          <li v-for="sn in detail.sourceNotes" :key="sn.noteId">
+            <button class="note-link" @click="openNote(sn.noteId)">《{{ sn.title }}》</button>
+          </li>
+          <li v-if="!detail.sourceNotes.length" class="empty-row">没有溯源笔记</li>
+        </ul>
+      </section>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.concept-page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 20px 28px 48px;
+}
+
+.page-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.concept-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.concept-head h1 {
+  margin: 0;
+  font-size: 26px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.label-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.label-badge {
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: #eef2f8;
+  color: #4e5b6e;
+  font-size: 12px;
+}
+
+.concept-desc {
+  margin: 12px 0 18px;
+  font-size: 15px;
+  line-height: 1.8;
+  color: #3a4150;
+}
+
+.leaf-hint {
+  margin: 0 0 18px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff8e6;
+  border: 1px solid #f3e0b0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #8a5a00;
+}
+
+.panel {
+  margin-bottom: 22px;
+  padding: 16px 18px;
+  background: #fff;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+}
+
+.panel h2 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  color: var(--color-text);
+}
+
+.panel h2 .count {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--color-text-faint);
+}
+
+.link-list,
+.note-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.link-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+}
+
+.rel-chip {
+  border: 1px solid #dfe6f0;
+  background: #f7f9fc;
+  border-radius: 12px;
+  padding: 2px 10px;
+  font-size: 13px;
+  color: #2f4a6d;
+  cursor: pointer;
+}
+
+.rel-chip:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary-dark);
+}
+
+.rel-line {
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+
+.note-list li {
+  padding: 5px 0;
+}
+
+.note-link {
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 14px;
+  color: var(--color-primary-dark);
+  cursor: pointer;
+}
+
+.note-link:hover {
+  text-decoration: underline;
+}
+
+.empty-row {
+  padding: 6px 0;
+  font-size: 15px;
+  color: var(--color-text-faint);
+}
+
+.empty-card {
+  padding: 28px;
+  background: #fff;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+}
+
+.empty-title {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.empty-desc {
+  margin: 0 0 10px;
+  color: #8a5a00;
+  font-size: 13px;
+}
+
+.empty-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-text-faint);
+  line-height: 1.8;
+}
+
+.empty-hint a {
+  color: var(--color-primary-dark);
+}
+
+@media (max-width: 720px) {
+  .concept-page { padding: 12px; }
+}
+</style>

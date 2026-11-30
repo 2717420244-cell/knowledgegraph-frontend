@@ -1,5 +1,6 @@
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import * as d3 from 'd3'
 import ModalShell from '@/components/ModalShell.vue'
 import {
@@ -21,6 +22,13 @@ import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
 
 const ui = useUiStore()
+const router = useRouter()
+
+/** 抽屉里的「打开概念页」：把当前选中的节点带到独立页面，读完能顺手开笔记 */
+function openConceptPage(name) {
+  if (!name) return
+  router.push(/concepts/)
+}
 
 const svgRef = ref(null)
 const loading = ref(false)
@@ -765,6 +773,7 @@ function dragBehavior() {
         </ul>
 
         <div class="drawer-actions">
+          <button class="btn" @click="openConceptPage(selectedNode.name)">打开概念页</button>
           <button class="btn" @click="openMergePanel">合并到其他实体…</button>
           <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
         </div>
