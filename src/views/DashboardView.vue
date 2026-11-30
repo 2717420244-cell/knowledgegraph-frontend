@@ -259,14 +259,17 @@ async function loadGaps() {
 
         <div v-if="gaps" class="gap-grid">
           <div class="gap-box">
-            <div class="gap-title">悬空概念 <b>{{ gaps.isolatedTotal }}</b></div>
-            <p class="gap-desc">只连了 0—1 条线，等于「提到过但没进网络」</p>
+            <div class="gap-title">完全孤立 <b>{{ gaps.isolatedTotal }}</b></div>
+            <p class="gap-desc">
+              一条关系都没有，等于「提到过但完全没进网络」
+              <span v-if="gaps.leafCount" class="gap-note">另有 {{ gaps.leafCount }} 个概念只连一条线（稀疏图里属正常）</span>
+            </p>
             <ul v-if="gaps.isolated.length">
               <li v-for="n in gaps.isolated.slice(0, 5)" :key="'iso-' + n.name">
                 {{ n.name }}<span class="gap-meta">{{ n.degree }} 条边</span>
               </li>
             </ul>
-            <p v-else class="gap-ok">没有悬空概念</p>
+            <p v-else class="gap-ok">没有完全孤立的概念</p>
           </div>
 
           <div class="gap-box">
@@ -282,7 +285,10 @@ async function loadGaps() {
 
           <div class="gap-box">
             <div class="gap-title">断链关键节点 <b>{{ gaps.cutPointTotal }}</b></div>
-            <p class="gap-desc">去掉它，这块知识会裂成几片——单点风险</p>
+            <p class="gap-desc">
+              去掉它，这块知识会裂成几片——单点风险
+              <span v-if="gaps.cutPointHubTotal" class="gap-note">其中 {{ gaps.cutPointHubTotal }} 个是枢纽（度 ≥ 5）</span>
+            </p>
             <ul v-if="gaps.cutPoints.length">
               <li v-for="n in gaps.cutPoints.slice(0, 5)" :key="'cut-' + n.name">
                 {{ n.name }}<span class="gap-meta">度数 {{ n.degree }} · 断成 {{ n.parts }} 块</span>
@@ -385,6 +391,7 @@ async function loadGaps() {
 .gap-title { font-size: 13px; color: #333; }
 .gap-title b { margin-left: 4px; font-size: 18px; color: var(--color-primary-dark); }
 .gap-desc { margin: 6px 0 8px; font-size: 11px; line-height: 1.6; color: var(--color-text-faint); }
+.gap-note { display: block; margin-top: 3px; color: #9aa4af; }
 .gap-box ul { margin: 0; padding: 0; list-style: none; }
 .gap-box li {
   display: flex;
