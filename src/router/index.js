@@ -21,6 +21,13 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    // 笔记阅读页：列表点标题进来，可刷新、可直接分享链接
+    path: '/notes/:id(\\d+)',
+    name: 'note-detail',
+    component: () => import('@/views/NoteDetailView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/chat',
     name: 'chat',
     component: () => import('@/views/ChatView.vue'),

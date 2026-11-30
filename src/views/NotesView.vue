@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   listNotes, getNote, createNote, updateNote, deleteNote, searchNotes, parseNote, importNoteFile
 } from '@/api/notes'
@@ -7,9 +8,12 @@ import { importSampleNotes, SAMPLE_NOTES } from '@/api/samples'
 import ModalShell from '@/components/ModalShell.vue'
 import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
 import { noteToMarkdown, notesToMarkdown, statusText } from '@/utils/export-format'
+import { plainExcerpt } from '@/utils/markdown'
 import { useUiStore } from '@/stores/ui'
 
 const ui = useUiStore()
+const route = useRoute()
+const router = useRouter()
 
 const notes = ref([])
 const loading = ref(false)
@@ -51,8 +55,30 @@ const searching = computed(() => !!keyword.value.trim())
 // 所以以服务端 status === 'parsing' 为准，定时刷新直到没有解析中的笔记
 let pollTimer = null
 
-onMounted(() => loadNotes())
+onMounted(async () => {
+  await loadNotes()
+  await openFromQuery()
+})
 onUnmounted(() => stopPolling())
+
+/**
+ * 详情页点「编辑」会跳到 /notes?edit=<id>，这里把弹窗打开。
+ * 打开后立刻清掉 query，避免刷新或返回时又弹一次。
+ */
+async function openFromQuery() {
+  const id = Number(route.query.edit)
+  if (!id) return
+  const target = notes.value.find(n => n.id === id) || { id }
+  router.replace({ path: '/notes' })
+  await openEdit(target)
+}
+
+/** 文件类型的中文显示：别在界面上甩 markdown/text 这种英文原值 */
+function fileTypeText(type) {
+  if (type === 'markdown') return 'Markdown'
+  if (type === 'text') return '纯文本'
+  return type || '未知类型'
+}
 
 /**
  * 有笔记在解析中就每 4 秒刷新一次列表，全部解析完自动停。
@@ -95,7 +121,7 @@ async function loadNotes() {
 
 /* ---------------- 导出（纯前端，不走后端接口） ---------------- */
 
-/** 单篇导出：列表接口不返回正文，必须单独拉一次详情 */
+/** 单篇导出：拉一次详情，确保导出的是库里最新正文 */
 async function exportNote(note) {
   try {
     const detail = await getNote(note.id)
@@ -144,7 +170,7 @@ function openCreate() {
 
 async function openEdit(note) {
   try {
-    // 列表接口不返回正文，这里单独拉一次详情
+    // 编辑前拉一次详情：编辑框里必须是库里最新的正文
     const detail = await getNote(note.id)
     editingId.value = note.id
     editingStatus.value = note.status
@@ -436,10 +462,13 @@ async function importFiles(files) {
     <div class="list">
       <div v-for="note in notes" :key="note.id" class="note-card">
         <div class="note-main">
-          <h3>{{ note.title }}</h3>
+          <h3>
+            <RouterLink class="note-title-link" :to="`/notes/${note.id}`">{{ note.title }}</RouterLink>
+          </h3>
+          <p class="excerpt">{{ plainExcerpt(note.content, 110) }}</p>
           <p class="meta">
             <span class="badge" :class="note.status">{{ statusText(note.status) }}</span>
-            <span>{{ note.fileType }}</span>
+            <span>{{ fileTypeText(note.fileType) }}</span>
             <span>{{ new Date(note.createdAt).toLocaleString() }}</span>
           </p>
         </div>
@@ -600,6 +629,28 @@ async function importFiles(files) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 标题是进入阅读页的入口：给它一个链接外观，但不要默认蓝色下划线 */
+.note-title-link {
+  color: inherit;
+  text-decoration: none;
+}
+.note-title-link:hover {
+  color: var(--color-primary-dark);
+  text-decoration: underline;
+}
+
+/* 两行正文摘要：让列表本身就能看出笔记写了什么，不必逐篇点开 */
+.excerpt {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-faint);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .meta {
   display: flex;
