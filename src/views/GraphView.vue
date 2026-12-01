@@ -27,7 +27,7 @@ const router = useRouter()
 /** 抽屉里的「打开概念页」：把当前选中的节点带到独立页面，读完能顺手开笔记 */
 function openConceptPage(name) {
   if (!name) return
-  router.push(/concepts/)
+  router.push(`/concepts/${encodeURIComponent(name)}`)
 }
 
 const svgRef = ref(null)
