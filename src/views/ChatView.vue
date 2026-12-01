@@ -7,6 +7,7 @@ import {
   getConversationMessages,
   listConversations,
   renameConversation,
+  streamChat,
 } from '@/api/chat'
 import { getNote } from '@/api/notes'
 import ModalShell from '@/components/ModalShell.vue'
@@ -233,14 +234,15 @@ async function send() {
   scrollToBottom()
 
   // 占位一条"思考中"的 AI 消息
-  const aiMsg = { role: 'ai', content: '', loading: true, showPaths: false }
+  const aiMsg = { role: 'ai', content: '', loading: true, streaming: true, showPaths: false }
   messages.value.push(aiMsg)
   scrollToBottom()
 
-  try {
-    const startedAt = Date.now()
-    const res = await askQuestion(question, activeId.value || undefined)
-    // 新会话：后端刚建好，记下 id 并刷新列表，标题已经取问题前 20 字
+  const startedAt = Date.now()
+  let gotToken = false
+
+  /** 把后端的完整响应铺到这条消息上（流式降级时也复用同一套字段） */
+  const applyResponse = (res) => {
     if (activeId.value == null && res.conversationId) {
       activeId.value = res.conversationId
     }
@@ -249,19 +251,69 @@ async function send() {
     aiMsg.chains = res.chains || []
     aiMsg.sources = res.sources || []
     aiMsg.hitEntities = res.hitEntities || []
-    // 是否用上了同一会话的上文：用于在答案下标注「结合上文」，
-    // 避免用户以为这个回答完全由本轮图谱依据支撑
     aiMsg.usedHistory = res.usedHistory === true
-    // 前端侧耗时，和后端日志里记的那份基本一致，用于展示
     aiMsg.latencyMs = Date.now() - startedAt
-    // 后端明确说「图谱里没有依据」时，隐藏溯源区，避免答案看着有出处
     aiMsg.hasEvidence = res.hasEvidence !== false
-    await loadConversations()
+  }
+
+  try {
+    await streamChat(
+      { question, conversationId: activeId.value || undefined },
+      {
+        // 依据先到：链路/来源/命中实体在第一个字出现之前就渲染出来，
+        // 用户看到的是"已经查到东西了，正在组织答案"，而不是空白转圈
+        onMeta(meta) {
+          aiMsg.paths = meta.paths || []
+          aiMsg.chains = meta.chains || []
+          aiMsg.sources = meta.sources || []
+          aiMsg.hitEntities = meta.hitEntities || []
+          aiMsg.hasEvidence = meta.hasEvidence !== false
+          aiMsg.usedHistory = meta.usedHistory === true
+          aiMsg.loading = false
+          scrollToBottom()
+        },
+        onDelta(token) {
+          gotToken = true
+          aiMsg.content += token
+          scrollToBottom()
+        },
+        onDone(done) {
+          // 新会话：后端刚建好，记下 id 并刷新列表，标题已经取问题前 20 字
+          if (activeId.value == null && done.conversationId) {
+            activeId.value = done.conversationId
+          }
+          // 耗时用后端的（从收到问题算起），比前端计时更接近真实处理时间
+          aiMsg.latencyMs = done.elapsedMs || Date.now() - startedAt
+          loadConversations()
+        },
+        onError(e) {
+          aiMsg.hasEvidence = false
+          aiMsg.content = aiMsg.content
+            ? aiMsg.content + '\n\n（回答中断：' + (e.message || '未知错误') + '）'
+            : '问答失败：' + (e.message || '未知错误')
+        },
+      },
+    )
   } catch (e) {
-    aiMsg.content = '问答失败：' + (e.message || '未知错误')
-    aiMsg.hasEvidence = false
+    // 流式整条链路走不通（代理不支持、接口 404、老浏览器）时自动降级成原来的同步问答：
+    // 宁可没有打字效果，也不能让用户问不了问题
+    if (!gotToken) {
+      try {
+        const res = await askQuestion(question, activeId.value || undefined)
+        applyResponse(res)
+        aiMsg.degraded = true
+        await loadConversations()
+      } catch (e2) {
+        aiMsg.content = '问答失败：' + (e2.message || '未知错误')
+        aiMsg.hasEvidence = false
+      }
+    } else {
+      aiMsg.content += '\n\n（连接中断，以上为已生成的部分）'
+      aiMsg.hasEvidence = false
+    }
   } finally {
     aiMsg.loading = false
+    aiMsg.streaming = false
     sending.value = false
     scrollToBottom()
   }
@@ -459,7 +511,7 @@ onMounted(async () => {
         <p v-if="loadingMessages" class="empty">正在加载对话...</p>
 
         <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
-          <div class="bubble">{{ m.content }}</div>
+          <div class="bubble">{{ m.content }}<span v-if="m.streaming" class="cursor">▍</span></div>
 
           <div v-if="m.loading" class="typing">
             <span></span><span></span><span></span> 正在检索图谱并生成答案...
@@ -754,6 +806,14 @@ onMounted(async () => {
 .msg.ai .bubble { background: #fff; border: 1px solid var(--color-border); }
 
 .typing { font-size: 12px; color: var(--color-text-muted); margin-top: 6px; }
+/* 流式输出时的光标：有它才看得出"还在写"，否则文字一段段冒出来像卡顿 */
+.cursor {
+  display: inline-block;
+  margin-left: 1px;
+  color: var(--color-primary);
+  animation: blink 1s steps(1) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
 .latency { font-size: 11px; color: var(--color-text-faint); margin-top: 4px; }
 .meta-line { display: flex; align-items: center; gap: 8px; }
 .meta-line .latency { margin-top: 4px; }
