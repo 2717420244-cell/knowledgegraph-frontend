@@ -35,6 +35,13 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    // 自测：题目从图谱里出，用来测量「哪些概念真的没掌握」
+    path: '/review',
+    name: 'review',
+    component: () => import('@/views/ReviewView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/chat',
     name: 'chat',
     component: () => import('@/views/ChatView.vue'),

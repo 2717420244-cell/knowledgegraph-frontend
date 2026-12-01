@@ -32,6 +32,7 @@ const navItems = [
   { path: '/graph', label: '图谱' },
   { path: '/notes', label: '笔记' },
   { path: '/chat', label: '问答' },
+  { path: '/review', label: '自测' },
   { path: '/dashboard', label: '统计' },
   { path: '/settings', label: '设置' }
 ]

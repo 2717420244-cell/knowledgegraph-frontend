@@ -6,7 +6,9 @@ import { PieChart, BarChart } from 'echarts/charts'
 import { TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { getStats, getGaps } from '@/api/graph'
+import { getReviewMastery } from '@/api/review'
 import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
+import { useRouter } from 'vue-router'
 
 echarts.use([PieChart, BarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, CanvasRenderer])
 
@@ -18,6 +20,13 @@ const stats = ref(null)
 const gaps = ref(null)
 const gapsLoading = ref(false)
 const gapsError = ref('')
+
+/** 掌握度：来自自测记录，同样是独立请求，没有测过时返回全 0 而不是报错 */
+const mastery = ref(null)
+const masteryLoading = ref(false)
+const masteryError = ref('')
+
+const router = useRouter()
 
 const labelRef = ref(null)
 const relationRef = ref(null)
@@ -32,6 +41,7 @@ let resizeTimer = null
 onMounted(() => {
   loadStats()
   loadGaps()
+  loadMastery()
   window.addEventListener('resize', handleWindowResize)
 })
 
@@ -182,6 +192,7 @@ function renderTopNodesBar() {
 function refresh() {
   loadStats()
   loadGaps()
+  loadMastery()
 }
 
 /** 知识缺口。四类都是后端按图结构算出来的，前端只负责展示。 */
@@ -195,6 +206,38 @@ async function loadGaps() {
   } finally {
     gapsLoading.value = false
   }
+}
+
+/** 掌握度。没测过任何题时后端返回全 0，不算错误 */
+async function loadMastery() {
+  masteryLoading.value = true
+  masteryError.value = ''
+  try {
+    mastery.value = await getReviewMastery()
+  } catch (e) {
+    masteryError.value = e.message || '加载掌握度失败'
+  } finally {
+    masteryLoading.value = false
+  }
+}
+
+/** 堆叠条里某一段的宽度（相对全部概念数） */
+function segWidth(count) {
+  const total = mastery.value?.conceptCount || 0
+  if (!total) return '0%'
+  return ((count || 0) / total) * 100 + '%'
+}
+
+function percent(value) {
+  return Math.round((value || 0) * 100) + '%'
+}
+
+function goReview() {
+  router.push('/review')
+}
+
+function openConcept(name) {
+  router.push('/concepts/' + encodeURIComponent(name))
 }
 </script>
 
@@ -309,6 +352,53 @@ async function loadGaps() {
           </div>
         </div>
       </section>
+
+      <!-- 掌握度：图算得出「有没有连上」，只有测过才知道「会不会」 -->
+      <section class="mastery">
+        <div class="gaps-head">
+          <h3>掌握度地图</h3>
+          <span v-if="mastery" class="gaps-sub">
+            已测 {{ mastery.testedCount }} / {{ mastery.conceptCount }} 个概念 · 累计 {{ mastery.totalAnswers }} 题
+          </span>
+          <span v-if="masteryLoading" class="gaps-sub">加载中…</span>
+          <span class="gaps-spacer"></span>
+          <button class="btn" @click="goReview">去自测</button>
+        </div>
+
+        <p v-if="masteryError" class="tip error">{{ masteryError }}</p>
+
+        <template v-if="mastery">
+          <div class="m-bar">
+            <span class="m-seg mastered" :style="{ width: segWidth(mastery.masteredCount) }"></span>
+            <span class="m-seg shaky" :style="{ width: segWidth(mastery.shakyCount) }"></span>
+            <span class="m-seg weak" :style="{ width: segWidth(mastery.weakCount) }"></span>
+            <span class="m-seg probing" :style="{ width: segWidth(mastery.probingCount) }"></span>
+            <span class="m-seg untested" :style="{ width: segWidth(mastery.untestedCount) }"></span>
+          </div>
+
+          <div class="m-legend">
+            <span class="m-key"><i class="dot mastered"></i>掌握 <b>{{ mastery.masteredCount }}</b></span>
+            <span class="m-key"><i class="dot shaky"></i>凑合 <b>{{ mastery.shakyCount }}</b></span>
+            <span class="m-key"><i class="dot weak"></i>薄弱 <b>{{ mastery.weakCount }}</b></span>
+            <span class="m-key"><i class="dot probing"></i>测过一次 <b>{{ mastery.probingCount }}</b></span>
+            <span class="m-key"><i class="dot untested"></i>还没测 <b>{{ mastery.untestedCount }}</b></span>
+            <span class="m-rate">累计正确率 <b>{{ percent(mastery.correctRate) }}</b></span>
+          </div>
+
+          <div v-if="mastery.weakConcepts && mastery.weakConcepts.length" class="m-weak">
+            <span class="m-weak-label">待巩固</span>
+            <button
+              v-for="item in mastery.weakConcepts.slice(0, 8)"
+              :key="'weak-' + item.name"
+              class="m-chip"
+              @click="openConcept(item.name)"
+            >
+              {{ item.name }}<i>{{ percent(item.rate) }}</i>
+            </button>
+          </div>
+          <p v-else class="gap-ok">还没有测出薄弱概念——去自测一轮，这里就有数据了</p>
+        </template>
+      </section>
     </template>
 
     <p v-else-if="!loading && !errorMsg" class="tip">暂无数据</p>
@@ -406,11 +496,81 @@ async function loadGaps() {
 .gap-meta { color: #9aa4af; white-space: nowrap; }
 .gap-ok { margin: 0; font-size: 12px; color: #3f9e6a; }
 
+/* ---------- 掌握度地图 ---------- */
+.mastery {
+  margin: 0 20px 20px;
+  padding: 16px 20px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+.gaps-spacer { margin-left: auto; }
+
+.m-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #eef1f4;
+}
+.m-seg { height: 100%; transition: width 0.3s ease; }
+.m-seg.mastered { background: #3f9e6a; }
+.m-seg.shaky { background: #e8b44a; }
+.m-seg.weak { background: #e07a5f; }
+.m-seg.probing { background: #9aa4af; }
+.m-seg.untested { background: #e6eaee; }
+
+.m-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.m-key { display: inline-flex; align-items: center; gap: 5px; }
+.m-key b { color: var(--color-text); font-variant-numeric: tabular-nums; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.dot.mastered { background: #3f9e6a; }
+.dot.shaky { background: #e8b44a; }
+.dot.weak { background: #e07a5f; }
+.dot.probing { background: #9aa4af; }
+.dot.untested { background: #e6eaee; border: 1px solid #d8dee5; }
+.m-rate { margin-left: auto; font-size: 12px; color: var(--color-text-faint); }
+.m-rate b { color: var(--color-primary-dark); font-variant-numeric: tabular-nums; }
+
+.m-weak {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed #eef1f4;
+}
+.m-weak-label { font-size: 12px; color: var(--color-text-faint); }
+.m-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 999px;
+  padding: 2px 10px;
+  background: var(--color-surface);
+  font-size: 12px;
+  color: var(--color-text);
+  cursor: pointer;
+}
+.m-chip:hover { border-color: var(--color-primary); color: var(--color-primary-dark); }
+.m-chip i { font-style: normal; color: #b5522f; font-variant-numeric: tabular-nums; }
+
 @media (max-width: 900px) {
   .cards { flex-wrap: wrap; }
   .card { flex: 1 1 calc(50% - 8px); min-width: 150px; }
   .chart-box { width: 100%; }
   .gap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mastery { margin: 0 20px 20px; }
 }
 @media (max-width: 560px) {
   .cards { padding: 12px 12px 0; gap: 10px; }
@@ -419,5 +579,8 @@ async function loadGaps() {
   .chart { height: 260px; }
   .gaps { margin: 0 12px 12px; padding: 12px; }
   .gap-grid { grid-template-columns: 1fr; }
+  .mastery { margin: 0 12px 12px; padding: 12px; }
+  .m-legend { gap: 10px; }
+  .m-rate { margin-left: 0; }
 }
 </style>
