@@ -2,15 +2,15 @@
 import { computed, nextTick, ref, onMounted, onUnmounted } from 'vue'
 // 按需引入 echarts：只要饼图 + 柱状图，避免把整个 echarts 打进包里（整包约 1 MB）
 import * as echarts from 'echarts/core'
-import { PieChart, BarChart } from 'echarts/charts'
-import { TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent } from 'echarts/components'
+import { PieChart, BarChart, RadarChart } from 'echarts/charts'
+import { TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, RadarComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { getStats, getGaps } from '@/api/graph'
 import { getReviewMastery } from '@/api/review'
 import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
 import { useRouter } from 'vue-router'
 
-echarts.use([PieChart, BarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, CanvasRenderer])
+echarts.use([PieChart, BarChart, RadarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, RadarComponent, LegendComponent, CanvasRenderer])
 
 const loading = ref(false)
 const errorMsg = ref('')
@@ -31,11 +31,13 @@ const router = useRouter()
 const labelRef = ref(null)
 const relationRef = ref(null)
 const topNodeRef = ref(null)
+const radarRef = ref(null)
 
 // 图表实例
 let labelChart = null
 let relationChart = null
 let topNodeChart = null
+let radarChart = null
 let resizeTimer = null
 
 onMounted(() => {
@@ -56,9 +58,11 @@ function disposeCharts() {
   labelChart?.dispose()
   relationChart?.dispose()
   topNodeChart?.dispose()
+  radarChart?.dispose()
   labelChart = null
   relationChart = null
   topNodeChart = null
+  radarChart = null
 }
 
 /** 窗口变化后等布局稳定再重绘，避免拖动窗口时每像素都 resize 一次 */
@@ -68,6 +72,7 @@ function handleWindowResize() {
     labelChart?.resize()
     relationChart?.resize()
     topNodeChart?.resize()
+    radarChart?.resize()
   }, 150)
 }
 
@@ -91,6 +96,8 @@ function renderCharts() {
   renderLabelPie()
   renderRelationBar()
   renderTopNodesBar()
+  // 雷达图容器在 v-if="stats" 里；mastery 可能先于 stats 返回（那时 ref 还是 null），这里补画一次
+  renderRadar()
 }
 
 /** 实体类型饼图 */
@@ -214,11 +221,57 @@ async function loadMastery() {
   masteryError.value = ''
   try {
     mastery.value = await getReviewMastery()
+    // 雷达图容器在 v-if 里，等它真正插入 DOM 再 init
+    await nextTick()
+    renderRadar()
   } catch (e) {
     masteryError.value = e.message || '加载掌握度失败'
   } finally {
     masteryLoading.value = false
   }
+}
+
+/** 学习画像雷达图：按主题看「每块知识考得怎么样」，维度取最大的 8 个主题（32 个全画没法看）。
+ *  数值 = 该主题题目正确率（%）；没测过的主题画出来是 0，tooltip 里如实标注。 */
+const RADAR_TOPICS = 8
+const radarTopics = computed(() =>
+  (mastery.value?.topicStats || []).slice().sort((a, b) => b.size - a.size).slice(0, RADAR_TOPICS)
+)
+
+function renderRadar() {
+  const el = radarRef.value
+  if (!el || !mastery.value || !mastery.value.testedCount) return
+  radarChart?.dispose()
+  radarChart = echarts.init(el)
+
+  const topics = radarTopics.value
+  radarChart.setOption({
+    title: { text: '学习画像（按主题的正确率）', left: 'center', textStyle: { fontSize: 14 } },
+    tooltip: {
+      trigger: 'item',
+      formatter: () => topics.map(t =>
+        `${t.topicName}：${percent(t.rate)}（测 ${t.tested}/${t.size} 个概念）`
+      ).join('<br/>')
+    },
+    radar: {
+      indicator: topics.map(t => ({ name: t.topicName, max: 100 })),
+      radius: '62%',
+      center: ['50%', '56%'],
+      axisName: { fontSize: 11, color: '#5c6672' },
+      splitArea: { areaStyle: { color: ['#fbfcfe', '#f2f5f9'] } }
+    },
+    series: [{
+      type: 'radar',
+      data: [{
+        value: topics.map(t => Math.round((t.rate || 0) * 100)),
+        name: '正确率',
+        areaStyle: { color: 'rgba(78,121,167,0.28)' },
+        lineStyle: { color: '#4e79a7' },
+        itemStyle: { color: '#4e79a7' },
+        symbolSize: 4
+      }]
+    }]
+  })
 }
 
 /** 堆叠条里某一段的宽度（相对全部概念数） */
@@ -410,6 +463,12 @@ function openConcept(name) {
           </div>
           <p v-else class="gap-ok">还没有测出薄弱概念——去自测一轮，这里就有数据了</p>
 
+          <!-- 学习画像雷达图：主题条回答「哪块弱」，雷达回答「整体形状」——一眼看出偏科 -->
+          <div v-if="mastery.testedCount" class="chart-box radar-box">
+            <div ref="radarRef" class="chart radar"></div>
+            <p class="radar-note">维度 = 最大的 {{ radarTopics.length }} 个主题 · 数值 = 该主题答题正确率 · 悬停看每个主题的作答量</p>
+          </div>
+
           <!-- 按主题分组：平铺清单只说「哪几个点不会」，聚到主题才能回答「这块是不是整体没吃透」 -->
           <div v-if="testedTopics.length" class="m-topics">
             <div class="m-topics-head">
@@ -479,6 +538,19 @@ function openConcept(name) {
 }
 .chart-box.wide { width: 100%; }
 .chart { width: 100%; height: 320px; }
+
+/* 学习画像雷达图：整行宽，与「按主题看」堆叠条互为图文 */
+.radar-box {
+  margin: 0 20px;
+  width: auto;
+}
+.chart.radar { height: 340px; }
+.radar-note {
+  margin: 4px 0 8px;
+  font-size: 11px;
+  color: var(--color-text-faint);
+  text-align: center;
+}
 
 /* ---------- 知识缺口 ---------- */
 .gaps {
