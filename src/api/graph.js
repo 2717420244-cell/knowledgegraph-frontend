@@ -25,6 +25,15 @@ export const getGaps = () =>
   request.get('/graph/gaps')
 
 /**
+ * 主题聚簇：标签传播把概念分成 N 个主题。
+ *
+ * 返回每个主题的规模/桥概念/top 概念、跨主题桥，以及概念→主题 id 的
+ * assignments 映射（图谱按主题着色要用它）。纯结构计算，不调大模型，结果可复现。
+ */
+export const getTopics = () =>
+  request.get('/graph/topics')
+
+/**
  * 全量图导出（不截断）。
  *
  * 与 getOverview 的区别：overview 为了力导向渲染性能把节点截到 300，

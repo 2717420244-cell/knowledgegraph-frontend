@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, ref, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, onMounted, onUnmounted } from 'vue'
 // 按需引入 echarts：只要饼图 + 柱状图，避免把整个 echarts 打进包里（整包约 1 MB）
 import * as echarts from 'echarts/core'
 import { PieChart, BarChart } from 'echarts/charts'
@@ -228,6 +228,18 @@ function segWidth(count) {
   return ((count || 0) / total) * 100 + '%'
 }
 
+/** 有作答记录的主题，后端已按「最该补的在前」排好，这里只筛未测的 */
+const testedTopics = computed(() =>
+  (mastery.value?.topicStats || []).filter(t => t.tested > 0).slice(0, 8)
+)
+
+/** 主题条内某一段的宽度：相对该主题已测概念数，而不是主题总概念数 */
+function topicSeg(topic, count) {
+  const tested = topic.tested || 0
+  if (!tested) return '0%'
+  return ((count || 0) / tested) * 100 + '%'
+}
+
 function percent(value) {
   return Math.round((value || 0) * 100) + '%'
 }
@@ -397,6 +409,24 @@ function openConcept(name) {
             </button>
           </div>
           <p v-else class="gap-ok">还没有测出薄弱概念——去自测一轮，这里就有数据了</p>
+
+          <!-- 按主题分组：平铺清单只说「哪几个点不会」，聚到主题才能回答「这块是不是整体没吃透」 -->
+          <div v-if="testedTopics.length" class="m-topics">
+            <div class="m-topics-head">
+              <span>按主题看</span>
+              <span class="gaps-sub">已测 {{ testedTopics.length }} 个主题 · 来自图谱聚簇</span>
+            </div>
+            <div v-for="t in testedTopics" :key="'topic-' + t.topicId" class="m-topic-row">
+              <span class="m-topic-name">{{ t.topicName }}</span>
+              <span class="m-topic-bar">
+                <i class="mastered" :style="{ width: topicSeg(t, t.mastered) }"></i>
+                <i class="shaky" :style="{ width: topicSeg(t, t.shaky) }"></i>
+                <i class="weak" :style="{ width: topicSeg(t, t.weak) }"></i>
+                <i class="probing" :style="{ width: topicSeg(t, t.probing) }"></i>
+              </span>
+              <span class="m-topic-meta">测 {{ t.tested }}/{{ t.size }} · 正确率 {{ percent(t.rate) }}</span>
+            </div>
+          </div>
         </template>
       </section>
     </template>
@@ -564,6 +594,56 @@ function openConcept(name) {
 }
 .m-chip:hover { border-color: var(--color-primary); color: var(--color-primary-dark); }
 .m-chip i { font-style: normal; color: #b5522f; font-variant-numeric: tabular-nums; }
+
+/* ---------- 掌握度按主题分组 ---------- */
+.m-topics {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed #eef1f4;
+}
+.m-topics-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+.m-topic-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+}
+.m-topic-name {
+  flex: 0 0 120px;
+  font-size: 13px;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m-topic-bar {
+  flex: 1 1 auto;
+  display: flex;
+  height: 8px;
+  min-width: 80px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #eef1f4;
+}
+.m-topic-bar i { height: 100%; transition: width 0.3s ease; }
+.m-topic-bar .mastered { background: #3f9e6a; }
+.m-topic-bar .shaky { background: #e8b44a; }
+.m-topic-bar .weak { background: #e07a5f; }
+.m-topic-bar .probing { background: #9aa4af; }
+.m-topic-meta {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--color-text-faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 
 @media (max-width: 900px) {
   .cards { flex-wrap: wrap; }

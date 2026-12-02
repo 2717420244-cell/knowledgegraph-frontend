@@ -9,6 +9,7 @@ import {
   getNodeDetail,
   searchNodes,
   getRelations,
+  getTopics,
   updateEdge,
   deleteEdge,
   deleteNode,
@@ -16,7 +17,7 @@ import {
   exportGraph
 } from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
-import { LABEL_COLORS, GRAPH_LABELS, colorOf } from '@/constants/colors'
+import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf } from '@/constants/colors'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
@@ -301,6 +302,42 @@ let resizeObserver = null
 
 // 被隐藏的标签集合（点击图例切换）
 const hiddenLabels = ref(new Set())
+
+// ==================== 按主题着色（聚簇）====================
+/** 'label' = 按实体类型（默认），'topic' = 按聚簇主题 */
+const colorMode = ref('label')
+/** 概念名 → 主题 id，切到主题模式时才拉一次 */
+let topicAssignments = null
+
+async function toggleColorMode() {
+  const next = colorMode.value === 'label' ? 'topic' : 'label'
+  if (next === 'topic' && !topicAssignments) {
+    try {
+      const data = await getTopics()
+      topicAssignments = data.assignments || {}
+    } catch (e) {
+      ui.toast('加载主题失败：' + (e.message || '未知错误'), 'error')
+      return
+    }
+  }
+  colorMode.value = next
+  applyNodeColors()
+}
+
+/** 节点填充色：主题模式看 assignments，其余按实体类型 */
+function nodeFill(d) {
+  if (colorMode.value === 'topic') {
+    const topicId = topicAssignments?.[d.name]
+    return topicColorOf(topicId == null ? -1 : topicId)
+  }
+  return colorOf(d.label)
+}
+
+/** 只重刷已画节点的填充色，不重跑力学仿真（画面不跳） */
+function applyNodeColors() {
+  if (!svgRef.value) return
+  d3.select(svgRef.value).selectAll('circle').attr('fill', nodeFill)
+}
 
 /** 图例点击：隐藏/显示某类实体 */
 function toggleLabel(label) {
@@ -647,7 +684,7 @@ function drawGraph({ resetView = false } = {}) {
       .data(nodes)
       .join('circle')
       .attr('r', nodeRadius)
-      .attr('fill', d => colorOf(d.label))
+      .attr('fill', nodeFill)
       .attr('stroke', '#fff')
       .attr('stroke-width', 2)
       .style('cursor', 'pointer')
@@ -729,6 +766,15 @@ function dragBehavior() {
       />
       <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
+      <button
+          class="btn"
+          :class="{ active: colorMode === 'topic' }"
+          :disabled="loading || nodeCount === 0"
+          :title="colorMode === 'label' ? '切换为按主题聚簇着色' : '切换回按实体类型着色'"
+          @click="toggleColorMode"
+      >
+        {{ colorMode === 'label' ? '按主题着色' : '按类型着色' }}
+      </button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphPng">导出 PNG</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphJson">导出 JSON</button>
       <span class="spacer"></span>
@@ -792,15 +838,31 @@ function dragBehavior() {
       </div>
 
       <div class="legend">
-        <span
-            v-for="label in GRAPH_LABELS"
-            :key="label"
-            class="legend-item"
-            :class="{ off: hiddenLabels.has(label) }"
-            @click="toggleLabel(label)"
-        >
-          <i :style="{ background: LABEL_COLORS[label] }"></i>{{ label }}
-        </span>
+        <template v-if="colorMode === 'label'">
+          <span
+              v-for="label in GRAPH_LABELS"
+              :key="label"
+              class="legend-item"
+              :class="{ off: hiddenLabels.has(label) }"
+              @click="toggleLabel(label)"
+          >
+            <i :style="{ background: LABEL_COLORS[label] }"></i>{{ label }}
+          </span>
+        </template>
+        <template v-else>
+          <!-- 主题模式下实体过滤仍可点；颜色图例改为说明——32 个主题列不下，明细在「主题」页 -->
+          <span
+              v-for="label in GRAPH_LABELS"
+              :key="'f-' + label"
+              class="legend-item"
+              :class="{ off: hiddenLabels.has(label) }"
+              title="点击隐藏/显示这类实体（着色与它无关）"
+              @click="toggleLabel(label)"
+          >
+            {{ label }}
+          </span>
+          <span class="legend-note">颜色 = 主题聚簇，明细见「主题」页 · 灰色 = 未归类</span>
+        </template>
       </div>
     </div>
 
@@ -898,6 +960,13 @@ function dragBehavior() {
 .search:focus { border-color: var(--color-primary); }
 .hint-text { font-size: 12px; color: var(--color-text-faint); }
 
+/* 着色模式按钮：主题模式激活时给出选中态 */
+.page-bar .btn.active {
+  border-color: var(--color-primary);
+  color: var(--color-primary-dark);
+  background: #eef4fa;
+}
+
 .canvas-wrap {
   position: relative;
   flex: 1;
@@ -955,6 +1024,12 @@ function dragBehavior() {
 }
 .legend-item:hover { background: #f0f4f8; }
 .legend-item.off { opacity: .4; text-decoration: line-through; }
+.legend-note {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-faint);
+  user-select: none;
+}
 .legend i {
   width: 10px;
   height: 10px;

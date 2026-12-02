@@ -35,6 +35,13 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    // 主题：标签传播聚簇把概念分成 N 个主题，图谱的「中间层」
+    path: '/topics',
+    name: 'topics',
+    component: () => import('@/views/TopicsView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     // 自测：题目从图谱里出，用来测量「哪些概念真的没掌握」
     path: '/review',
     name: 'review',

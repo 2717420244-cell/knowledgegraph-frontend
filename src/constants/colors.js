@@ -17,3 +17,24 @@ export const FALLBACK_COLOR = '#999999'
 export function colorOf(label) {
   return LABEL_COLORS[label] || FALLBACK_COLOR
 }
+
+/**
+ * 主题聚簇配色：按主题 id 循环取色。
+ *
+ * 20 色取自 Tableau/D3 分类色板——相邻色相差异足够大，
+ * 30 多个主题循环使用时相邻簇撞色的概率也可接受。
+ */
+export const TOPIC_COLORS = [
+  '#4e79a7', '#f28e2b', '#e15759', '#76b7b2', '#59a14f',
+  '#edc948', '#b07aa1', '#ff9da7', '#9c755f', '#bab0ac',
+  '#86bcb6', '#8cd17d', '#b6992d', '#499894', '#e377c2',
+  '#7f7f7f', '#bcdd69', '#d62728', '#17becf', '#aec7e8'
+]
+
+/** 未归类（topicId = -1 或没有归属）统一灰色 */
+export const UNASSIGNED_COLOR = '#d8dee5'
+
+export function topicColorOf(topicId) {
+  if (topicId == null || topicId < 0) return UNASSIGNED_COLOR
+  return TOPIC_COLORS[topicId % TOPIC_COLORS.length]
+}
