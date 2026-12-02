@@ -34,6 +34,14 @@ export const getTopics = () =>
   request.get('/graph/topics')
 
 /**
+ * 学习路径：以目标概念为终点，沿 DEPENDS_ON 反向找出全部前置知识，
+ * 按依赖分层排序（level 0 = 没有前置，可以最先学）。
+ * cycles 列出互相依赖成环的概念（先后无所谓）。纯结构计算，不调大模型。
+ */
+export const getLearningPath = (target) =>
+  request.get('/graph/path', { params: { target } })
+
+/**
  * 全量图导出（不截断）。
  *
  * 与 getOverview 的区别：overview 为了力导向渲染性能把节点截到 300，

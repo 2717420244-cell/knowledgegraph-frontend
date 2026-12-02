@@ -11,7 +11,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getNodeDetail } from '@/api/graph'
+import { getNodeDetail, getLearningPath } from '@/api/graph'
 import { colorOf } from '@/constants/colors'
 
 const route = useRoute()
@@ -20,6 +20,19 @@ const router = useRouter()
 const detail = ref(null)
 const loading = ref(true)
 const errorMsg = ref('')
+
+/** 学习路径（沿 DEPENDS_ON 反向的前置知识，按依赖分层） */
+const path = ref(null)
+const pathLoading = ref(false)
+const pathError = ref('')
+/** 按 level 分组渲染：[[level0 概念…], [level1 概念…]…] */
+const pathLevels = computed(() => {
+  const levels = []
+  for (const step of path.value?.steps || []) {
+    ;(levels[step.level] = levels[step.level] || []).push(step)
+  }
+  return levels
+})
 
 const conceptName = computed(() => String(route.params.name || ''))
 const outgoing = computed(() => (detail.value?.neighbors || []).filter(n => n.outgoing))
@@ -52,6 +65,25 @@ async function load() {
     errorMsg.value = e.message || '这个概念不存在，或已被删除'
   } finally {
     loading.value = false
+  }
+  loadPath()
+}
+
+/**
+ * 学习路径独立加载：路径接口比节点详情慢（要扫全图拓扑），
+ * 失败也不影响本页其余内容——降级成一行提示而不是整页报错。
+ */
+async function loadPath() {
+  path.value = null
+  pathError.value = ''
+  if (!conceptName.value) return
+  pathLoading.value = true
+  try {
+    path.value = await getLearningPath(conceptName.value)
+  } catch (e) {
+    pathError.value = e.message || '学习路径加载失败'
+  } finally {
+    pathLoading.value = false
   }
 }
 
@@ -111,6 +143,41 @@ watch(conceptName, load)
           </li>
           <li v-if="!incoming.length" class="empty-row">没有入边</li>
         </ul>
+      </section>
+
+      <section class="panel">
+        <h2>
+          学它之前，先学这些 <span class="count">{{ path?.prerequisiteCount ?? 0 }}</span>
+          <span class="path-sub">沿 DEPENDS_ON 依赖边倒推，不调用大模型</span>
+        </h2>
+
+        <p v-if="pathLoading" class="tip">正在倒推依赖链…</p>
+        <p v-else-if="pathError" class="tip">{{ pathError }}</p>
+
+        <template v-else-if="path">
+          <p v-if="!path.steps.length" class="empty-row">
+            图谱里没有指向它的依赖边 —— 它可以直接学，不需要前置知识。
+          </p>
+          <ol v-else class="level-list">
+            <li v-for="(steps, lv) in pathLevels" :key="lv" class="level-row">
+              <span class="level-badge" :class="'lv-' + Math.min(lv, 4)">第 {{ lv + 1 }} 步</span>
+              <span class="level-chips">
+                <button v-for="s in steps" :key="s.name" class="rel-chip"
+                        :title="s.dependsOn.length ? '先学：' + s.dependsOn.join('、') : '没有前置'"
+                        @click="openConcept(s.name)">{{ s.name }}</button>
+              </span>
+            </li>
+            <li class="level-row level-row-target">
+              <span class="level-badge lv-target">目标</span>
+              <span class="level-chips"><span class="rel-chip target-chip">{{ conceptName }}</span></span>
+            </li>
+          </ol>
+
+          <p v-if="path.cycles.length" class="cycle-hint">
+            注意：{{ path.cycles.map(c => c.members.join(' ↔ ')).join('；') }}
+            互相依赖成环（多半是抽取时方向标反了），它们排在同一层，先后无所谓。
+          </p>
+        </template>
       </section>
 
       <section class="panel">
@@ -255,6 +322,76 @@ watch(conceptName, load)
 
 .note-link:hover {
   text-decoration: underline;
+}
+
+/* ===== 学习路径 ===== */
+.path-sub {
+  margin-left: 8px;
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+
+.level-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.level-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px dashed #edf1f7;
+}
+
+.level-row:last-child {
+  border-bottom: none;
+}
+
+.level-badge {
+  flex: none;
+  width: 56px;
+  margin-top: 2px;
+  padding: 2px 0;
+  border-radius: 10px;
+  text-align: center;
+  font-size: 12px;
+  background: #eef2f8;
+  color: #4e5b6e;
+}
+
+/* 层级越深颜色越暖：提示「越往后越依赖前面」 */
+.level-badge.lv-0 { background: #e6f2ea; color: #2f7a4d; }
+.level-badge.lv-1 { background: #e8eff8; color: #3a6298; }
+.level-badge.lv-2 { background: #fdf3e2; color: #9a6b12; }
+.level-badge.lv-3 { background: #fbe9e2; color: #a04f2c; }
+.level-badge.lv-4 { background: #f0e9f7; color: #6d4a8f; }
+.level-badge.lv-target { background: var(--color-primary); color: #fff; }
+
+.level-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.target-chip {
+  cursor: default;
+  border-color: var(--color-primary);
+  color: var(--color-primary-dark);
+  background: #eef4fa;
+}
+
+.cycle-hint {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff8e6;
+  border: 1px solid #f3e0b0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #8a5a00;
 }
 
 .empty-row {
