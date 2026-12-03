@@ -545,10 +545,13 @@ onMounted(async () => {
                 @click="openSource(s)"
               >
                 《{{ s.noteTitle }}》
+                <span v-if="s.from === 'vector' || s.from === 'both'" class="from-tag">{{
+                    s.from === 'both' ? '图谱+语义' : '语义'
+                  }}</span>
               </button>
             </div>
 
-            <!-- 命中的原文片段：没有向量检索，就把命中实体定位到具体句子 -->
+            <!-- 命中的原文片段：图谱来源是「命中实体定位到句子」，语义来源是向量召回的片段本身 -->
             <div v-if="m.sources.some(s => s.snippet)" class="ev-snippets">
               <div v-for="s in m.sources.filter(s => s.snippet)" :key="'snip-' + s.noteId" class="snippet">
                 <div class="snippet-head">
@@ -861,6 +864,14 @@ onMounted(async () => {
 }
 .chip.source:hover { background: #ffe9b8; border-color: #e6c987; }
 .chip.source:active { transform: translateY(1px); }
+.from-tag {
+  margin-left: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  border-radius: 3px;
+  background: #e8f0ff;
+  color: #3b5bdb;
+}
 .chip.mini { padding: 0 6px; font-size: 11px; }
 
 .ev-snippets { margin: 6px 0 8px; display: flex; flex-direction: column; gap: 8px; }
