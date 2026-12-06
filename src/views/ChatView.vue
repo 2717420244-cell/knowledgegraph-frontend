@@ -211,6 +211,7 @@ async function openConversation(c) {
         sources: r.sources || [],
         hitEntities: r.hitEntities || [],
         hasEvidence: r.hasEvidence !== false,
+        evidenceLevel: r.evidenceLevel || (r.hasEvidence !== false ? 'STRONG' : 'NONE'),
         latencyMs: r.latencyMs,
         showPaths: false,
       },
@@ -254,6 +255,7 @@ async function send() {
     aiMsg.usedHistory = res.usedHistory === true
     aiMsg.latencyMs = Date.now() - startedAt
     aiMsg.hasEvidence = res.hasEvidence !== false
+    aiMsg.evidenceLevel = res.evidenceLevel || (aiMsg.hasEvidence ? 'STRONG' : 'NONE')
   }
 
   try {
@@ -268,6 +270,7 @@ async function send() {
           aiMsg.sources = meta.sources || []
           aiMsg.hitEntities = meta.hitEntities || []
           aiMsg.hasEvidence = meta.hasEvidence !== false
+          aiMsg.evidenceLevel = meta.evidenceLevel || (aiMsg.hasEvidence ? 'STRONG' : 'NONE')
           aiMsg.usedHistory = meta.usedHistory === true
           aiMsg.loading = false
           scrollToBottom()
@@ -288,6 +291,7 @@ async function send() {
         },
         onError(e) {
           aiMsg.hasEvidence = false
+          aiMsg.evidenceLevel = 'NONE'
           aiMsg.content = aiMsg.content
             ? aiMsg.content + '\n\n（回答中断：' + (e.message || '未知错误') + '）'
             : '问答失败：' + (e.message || '未知错误')
@@ -306,10 +310,12 @@ async function send() {
       } catch (e2) {
         aiMsg.content = '问答失败：' + (e2.message || '未知错误')
         aiMsg.hasEvidence = false
+        aiMsg.evidenceLevel = 'NONE'
       }
     } else {
       aiMsg.content += '\n\n（连接中断，以上为已生成的部分）'
       aiMsg.hasEvidence = false
+      aiMsg.evidenceLevel = 'NONE'
     }
   } finally {
     aiMsg.loading = false
@@ -526,7 +532,16 @@ onMounted(async () => {
           </div>
 
           <!-- 只有 AI 消息且拿到数据才展示依据 -->
-          <div v-if="m.role === 'ai' && !m.loading && m.hasEvidence" class="evidence">
+          <div
+            v-if="m.role === 'ai' && !m.loading && m.hasEvidence"
+            class="evidence"
+            :class="{ 'evidence-weak': m.evidenceLevel === 'WEAK' }"
+          >
+            <!-- F-12：弱依据如实标出来——材料检索到了，但图谱链路与语义相似度没有互相印证，
+                 很可能只是问题里的普通词撞上了图谱概念名 -->
+            <div v-if="m.evidenceLevel === 'WEAK'" class="weak-banner">
+              ⚠ 弱依据：检索到的材料可能只是与问题个别词语重合，未确认与问题主题相关
+            </div>
             <div class="ev-row">
               <span class="ev-label">命中实体</span>
               <span v-if="m.hitEntities.length === 0" class="muted">无</span>
@@ -845,6 +860,20 @@ onMounted(async () => {
   background: #fff;
   border: 1px solid #eee;
   border-radius: 8px;
+}
+/* F-12：弱依据降级样式——依据如实展示，但配色从「可信白」换成「存疑黄」 */
+.evidence.evidence-weak {
+  background: #fffdf5;
+  border-color: #f0e2b6;
+}
+.weak-banner {
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: #8a6d1a;
+  background: #fdf3d7;
+  border: 1px solid #eedfae;
+  border-radius: 6px;
 }
 .ev-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .ev-label { color: var(--color-text-faint); margin-right: 4px; }
