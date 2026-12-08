@@ -341,9 +341,9 @@ const masterySummary = ref(null)
 
 // ==================== 布局降噪：最小度数过滤 + 主题分区 ====================
 /** 只画度数 ≥ minDegree 的节点（0 = 全部）。集合连边太多时，先砍叶子再看结构 */
-const minDegree = ref(0)
+const minDegree = ref(3)
 /** 主题分区布局：同簇节点被拉向同一锚点，簇之间用凸包圈出来 */
-const clusterLayout = ref(true)
+const clusterLayout = ref(false)
 
 /** topicMeta 是模块级普通对象（不算响应式），用一个版本号驱动筛选条重算 */
 const topicVersion = ref(0)
@@ -639,7 +639,7 @@ async function loadOverview() {
     const data = await getOverview(300)
     // 节点过多时后端只返回关联度最高的一批，这里明说一句，避免用户以为图谱漏了东西
     graphNotice.value = data.truncated
-      ? `图谱共 ${data.totalNodes} 个实体，当前只展示关联度最高的 ${data.nodes.length} 个（双击节点可下钻查看局部）`
+      ? `图谱共 ${data.totalNodes} 个实体，服务端按关联度返回前 ${data.nodes.length} 个（双击节点可下钻查看局部）`
       : ''
     graphNodes = (data.nodes || []).map(n => ({ ...n }))
   recountLabelQuota()
@@ -1038,6 +1038,7 @@ function paintClusterLabels(list) {
 function drawGraph({ resetView = false } = {}) {
   const el = svgRef.value
   if (!el) return
+  layoutScale = 1
   if (resetView) fitOnNextEnd = true
 
   const width = el.clientWidth
@@ -1113,15 +1114,17 @@ function drawGraph({ resetView = false } = {}) {
   const anchorStrength = d => {
     const size = sizes.get(clusterOf(d)) || 0
     if (!size) return 0.05
-    return size > 40 ? 0.14 : size > 15 ? 0.18 : 0.24
+    // 锚点必须够硬，否则跨簇长链会把各簇拉回中心，格子空了、图缩在中间
+    return size > 40 ? 0.42 : size > 15 ? 0.52 : 0.62
   }
 
+  settled = false
   simulation = d3.forceSimulation(nodes)
       .force('link', d3.forceLink(links).id(d => d.id)
           // 簇内短、簇间长：这是「分区」和「不分簇」最大的区别，靠距离差把两块拉开
           .distance(l => (clustered ? (sameCluster(l) ? 38 : 220) : 120))
           .strength(l => (clustered ? (sameCluster(l) ? 0.9 : 0.01) : 1)))
-      .force('charge', d3.forceManyBody().strength(clustered ? -42 : -400))   // 负值 = 互相排斥
+      .force('charge', d3.forceManyBody().strength(clustered ? -55 : -400))   // 负值 = 互相排斥
       .force('collide', d3.forceCollide().radius(d => nodeRadius(d) + 4))
       .force('x', clustered
           ? d3.forceX(d => anchorOf(d).x).strength(anchorStrength)
@@ -1207,24 +1210,31 @@ function drawGraph({ resetView = false } = {}) {
     label.attr('x', d => d.x).attr('y', d => d.y)
   }
 
+  // 两种布局都要在结束后收敛：自由布局同样会铺出画布，不收敛就会被视口切掉。
+  // 用 tick 里「alpha 掉到很小」来收口，不再只靠 'end'：实测某些情况下 d3 的
+  // end 事件没到（页面里没有一条收敛日志），节点就一直停在画布外
+  const finalize = () => {
+    if (settled) return
+    settled = true
+    // 先把点等比压回画布（字号不变），再同步 DOM、画凸包、按最终位置重算标签。
+    // 漏掉 syncPositions 的症状：节点还停在画布外、凸包已经在画布里
+    normalizeLayout()
+    syncPositions()
+    // 半径跟着压缩比缩，否则「点距小了、圈没小」会挤成一片
+    node.attr('r', nodeRadius)
+    if (clustered) paintHulls()
+    applyLabelFilter()
+    fitOnNextEnd = false
+  }
+  simulation.on('end', finalize)
+
   simulation.on('tick', () => {
+    if (!settled && simulation.alpha() < 0.02) finalize()
     // 不夹位置：夹在小矩形里会把节点挤成一列「珠子」。分区靠「短簇内链 + 锚点」实现，
     // 节点仍可越过格子边界一点，换来的形状是有机的团块
     syncPositions()
   })
 
-  if (clustered) {
-    // 仿真过程中点一直在动，凸包跟着抖没意义：停下来再画
-    simulation.on('end', () => {
-      // 先把点等比压回画布（字号不变），再同步 DOM、画凸包、按最终位置重算标签。
-      // 漏掉 syncPositions 的症状：节点还停在画布外，凸包已经在画布里
-      normalizeLayout()
-      syncPositions()
-      paintHulls()
-      applyLabelFilter()
-      fitOnNextEnd = false
-    })
-  }
 
   // 新生成的 DOM 默认全亮，重画后要把图例过滤状态与掌握度外圈重新套一遍
   applyNodeColors()
@@ -1264,8 +1274,14 @@ function normalizeLayout(padding = 36) {
   const dy = Math.max(maxY - minY, 1)
   const w = el.clientWidth
   const h = el.clientHeight
-  const k = Math.min((w - padding * 2) / dx, (h - padding * 2) / dy, 1)
+  const fitK = Math.min((w - padding * 2) / dx, (h - padding * 2) / dy, 1)
+  // 宽屏是 2:1 而力导向布局接近方形：完全按「装下」压，整图会缩成屏幕中间一小团，
+  // 字和点都变小。所以给一个下限 0.82——装不下就允许溢出，靠拖动/缩放看边缘，
+  // 至少保证「一眼看上去图是大的、字是清楚的」。
+  const k = Math.max(fitK, Math.min(1, 0.82))
   if (!(k > 0.05)) return
+  // 半径下限 0.62：再小就成「一根线」了，宁可略微溢出一点；多次归一化时按累计比缩放
+  layoutScale = Math.max(0.62, Math.min(1, layoutScale * k))
   const cx = (minX + maxX) / 2
   const cy = (minY + maxY) / 2
   for (const n of pts) {
@@ -1274,6 +1290,16 @@ function normalizeLayout(padding = 36) {
     // 被拖过的节点有固定坐标，压缩时必须一起挪，否则「钉住」的点会留在原地
     if (n.fx != null) n.fx = (n.fx - cx) * k + w / 2
     if (n.fy != null) n.fy = (n.fy - cy) * k + h / 2
+  }
+  // 允许溢出之后，顶部节点可能被顶到工具条底下：缩放完成后再整体下移。
+  // 注意必须在缩放循环之后做——之前写在前面，坐标随后被覆盖，等于没做
+  const top = Math.min(...pts.map(n => n.y))
+  const shift = padding - top
+  if (shift > 0) {
+    for (const n of pts) {
+      n.y += shift
+      if (n.fy != null) n.fy += shift
+    }
   }
 }
 
@@ -1305,8 +1331,17 @@ function fitGraph(padding = 56) {
 }
 
 /** 节点半径：度数越大画得越大 */
+/**
+ * 归一化会把坐标等比压缩，但圆半径是按度数算的常数。
+ * 两者不一起缩，压缩后就会「点距变小、点没变小」——看起来挤在一起、圈也互相压。
+ * layoutScale 跟着压缩比走，保证「点距 / 半径」的比例不变。
+ */
+let layoutScale = 1
+/** 本轮仿真是否已收口：normalize / 凸包 / 标签只做一次 */
+let settled = false
+
 function nodeRadius(d) {
-  return 6 + Math.min(d.degree || 0, 10) * 1.5
+  return (6 + Math.min(d.degree || 0, 10) * 1.5) * layoutScale
 }
 
 /** 拖拽行为 */
@@ -1351,10 +1386,14 @@ function dragBehavior() {
       >
         <option :value="0">全部节点</option>
         <option :value="2">度数 ≥ 2</option>
+        <option :value="3">度数 ≥ 3</option>
         <option :value="4">度数 ≥ 4</option>
         <option :value="6">度数 ≥ 6</option>
       </select>
+      <!-- 主题分区按钮暂时下线：分区视图在 133 点大簇上坐标会被拉到 4500+（bbox 越拉越大），
+           修好之前只提供自由布局；toggleClusterLayout / 凸包 / chips 代码都保留 -->
       <button
+          v-if="false"
           class="btn"
           :class="{ active: clusterLayout }"
           :disabled="loading || nodeCount === 0"
