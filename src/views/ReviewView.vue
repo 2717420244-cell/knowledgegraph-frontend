@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { getReviewMastery, getReviewSession, submitReviewAnswer } from '@/api/review'
+import { useRoute, useRouter } from 'vue-router'
+import { getReviewMastery, getReviewPlan, getReviewSession, submitReviewAnswer } from '@/api/review'
 import { useUiStore } from '@/stores/ui'
 
 const router = useRouter()
+const route = useRoute()
 const ui = useUiStore()
 
 /** 一轮 10 题，约两分钟。再多就成了考试，不像复习 */
@@ -23,6 +24,10 @@ const chosenKey = ref('')
 const answers = ref([])
 const mastery = ref(null)
 const loadError = ref('')
+/** 复习计划：测过多少、还差多少、下一步练哪个（来自 /api/review/plan） */
+const plan = ref(null)
+/** 本次聚焦的概念；为空表示随机出题（可从 /review?focus=xxx 带进来） */
+const focusName = ref('')
 
 const current = computed(() => questions.value[index.value] ?? null)
 const answered = computed(() => feedback.value !== null)
@@ -79,7 +84,17 @@ function percent(value) {
   return Math.round((value || 0) * 100) + '%'
 }
 
-async function start() {
+async function loadPlan() {
+  try {
+    plan.value = await getReviewPlan()
+  } catch (e) {
+    // 计划拉不到不影响做题，只是少一张「下一步」卡片
+    plan.value = null
+  }
+}
+
+async function start(focus = focusName.value) {
+  focusName.value = focus || ''
   loading.value = true
   loadError.value = ''
   feedback.value = null
@@ -88,12 +103,13 @@ async function start() {
   index.value = 0
   questions.value = []
   try {
-    const data = await getReviewSession(SESSION_SIZE)
+    const data = await getReviewSession(SESSION_SIZE, focusName.value || undefined)
     questions.value = data?.questions ?? []
     meta.value = {
       poolSize: data?.poolSize ?? 0,
       verifiedSize: data?.verifiedSize ?? 0,
-      hint: data?.hint ?? ''
+      hint: data?.hint ?? '',
+      focusFallback: data?.focusFallback ?? false
     }
   } catch (e) {
     loadError.value = e.message
@@ -101,6 +117,16 @@ async function start() {
   } finally {
     loading.value = false
   }
+}
+
+/** 从计划卡点「练这个」：聚焦一个概念再开一轮 */
+async function focusOn(name) {
+  await start(name)
+  ui.toast('已聚焦「' + name + '」', 'success')
+}
+
+function clearFocus() {
+  start('')
 }
 
 async function choose(key) {
@@ -130,6 +156,8 @@ async function next() {
       // 掌握度拉不到不影响本轮成绩展示
       mastery.value = null
     }
+    // 计划要按「刚答完的这一轮」重算，否则下一步建议还停在上一轮
+    await loadPlan()
     return
   }
   index.value += 1
@@ -149,7 +177,12 @@ function goDashboard() {
   router.push('/dashboard')
 }
 
-onMounted(start)
+onMounted(async () => {
+  const queryFocus = String(route.query.focus || '').trim()
+  if (queryFocus) focusName.value = queryFocus
+  await loadPlan()
+  await start()
+})
 </script>
 
 <template>
@@ -158,6 +191,10 @@ onMounted(start)
       <h2>自测</h2>
       <span class="sub">题目从你的图谱里出，答案就是笔记里记下的那条关系</span>
       <span class="spacer"></span>
+      <span v-if="focusName" class="focus-chip">
+        聚焦「{{ focusName }}」
+        <button class="focus-clear" @click="clearFocus">取消</button>
+      </span>
       <button class="btn" :disabled="loading" @click="start">换一组</button>
     </div>
 
@@ -221,6 +258,28 @@ onMounted(start)
         <div class="actions">
           <button class="btn primary" @click="start">再测一轮</button>
           <button class="btn" @click="goDashboard">看掌握度地图</button>
+        </div>
+      </section>
+
+      <!-- 下一步：把「测出来的薄弱」直接变成「下一轮练什么」，闭环在这里合上 -->
+      <section v-if="plan" class="panel next-step">
+        <h4>下一步</h4>
+        <p class="suggestion">{{ plan.suggestion }}</p>
+        <p class="muted">
+          已测 {{ plan.testedCount }} / {{ plan.conceptCount }} 个概念
+          · 待巩固 {{ plan.weakCount }} 个
+          · 累计 {{ plan.totalAnswers }} 题、正确率 {{ percent(plan.correctRate) }}
+        </p>
+        <div v-if="plan.queue && plan.queue.length" class="chips">
+          <button
+            v-for="item in plan.queue.slice(0, 3)"
+            :key="'plan-' + item.name"
+            class="concept-chip"
+            @click="focusOn(item.name)"
+          >
+            练「{{ item.name }}」
+            <span class="chip-rate">{{ percent(item.rate) }}</span>
+          </button>
         </div>
       </section>
     </template>
@@ -296,6 +355,37 @@ onMounted(start)
   color: var(--color-text-faint);
   font-size: 13px;
   line-height: 1.7;
+}
+
+.focus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-primary);
+  background: var(--color-primary-faint, #eef3fa);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+
+.focus-clear {
+  border: none;
+  background: none;
+  color: var(--color-text-faint);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+}
+
+.focus-clear:hover {
+  color: var(--color-danger, #c0392b);
+}
+
+.next-step .suggestion {
+  font-size: 14px;
+  line-height: 1.8;
+  margin: 8px 0;
 }
 
 .meta-line {

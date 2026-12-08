@@ -6,7 +6,7 @@ import { PieChart, BarChart, RadarChart } from 'echarts/charts'
 import { TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, RadarComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { getStats, getGaps } from '@/api/graph'
-import { getReviewMastery } from '@/api/review'
+import { getReviewMastery, getReviewPlan } from '@/api/review'
 import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
 import { useRouter } from 'vue-router'
 
@@ -23,6 +23,8 @@ const gapsError = ref('')
 
 /** 掌握度：来自自测记录，同样是独立请求，没有测过时返回全 0 而不是报错 */
 const mastery = ref(null)
+/** 复习计划：下一步练哪个（规则生成，不调模型） */
+const reviewPlan = ref(null)
 const masteryLoading = ref(false)
 const masteryError = ref('')
 
@@ -221,6 +223,12 @@ async function loadMastery() {
   masteryError.value = ''
   try {
     mastery.value = await getReviewMastery()
+    try {
+      reviewPlan.value = await getReviewPlan()
+    } catch (e) {
+      // 计划失败不影响掌握度卡片主体
+      reviewPlan.value = null
+    }
     // 雷达图容器在 v-if 里，等它真正插入 DOM 再 init
     await nextTick()
     renderRadar()
@@ -299,6 +307,11 @@ function percent(value) {
 
 function goReview() {
   router.push('/review')
+}
+
+/** 聚焦某个概念直接开练：把「下一步练哪个」变成一次点击 */
+function reviewFocus(name) {
+  router.push({ path: '/review', query: { focus: name } })
 }
 
 function openConcept(name) {
@@ -462,6 +475,19 @@ function openConcept(name) {
             </button>
           </div>
           <p v-else class="gap-ok">还没有测出薄弱概念——去自测一轮，这里就有数据了</p>
+
+          <!-- 下一步：把「哪块弱」变成「练哪个」，点击直接带着 focus 进自测 -->
+          <div v-if="reviewPlan" class="m-plan">
+            <span class="m-plan-label">下一步</span>
+            <span class="m-plan-text">{{ reviewPlan.suggestion }}</span>
+            <button
+              v-if="reviewPlan.queue && reviewPlan.queue.length"
+              class="btn"
+              @click="reviewFocus(reviewPlan.queue[0].name)"
+            >
+              聚焦「{{ reviewPlan.queue[0].name }}」练 10 道
+            </button>
+          </div>
 
           <!-- 学习画像雷达图：主题条回答「哪块弱」，雷达回答「整体形状」——一眼看出偏科 -->
           <div v-if="mastery.testedCount" class="chart-box radar-box">
@@ -666,6 +692,35 @@ function openConcept(name) {
 }
 .m-chip:hover { border-color: var(--color-primary); color: var(--color-primary-dark); }
 .m-chip i { font-style: normal; color: #b5522f; font-variant-numeric: tabular-nums; }
+
+/* 下一步计划：一句规则生成的话 + 一个直达按钮，不调模型 */
+.m-plan {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding: 10px 12px;
+  background: #f6f9fd;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+
+.m-plan-label {
+  font-size: 12px;
+  color: var(--color-primary);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 1px 6px;
+  flex: none;
+}
+
+.m-plan-text {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--color-text-muted);
+  flex: 1 1 320px;
+}
 
 /* ---------- 掌握度按主题分组 ---------- */
 .m-topics {

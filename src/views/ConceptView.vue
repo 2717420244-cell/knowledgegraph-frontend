@@ -40,6 +40,34 @@ const incoming = computed(() => (detail.value?.neighbors || []).filter(n => !n.o
 const neighborCount = computed(() => (detail.value?.neighbors || []).length)
 const isLeaf = computed(() => neighborCount.value <= 1)
 
+/** 掌握度标签：与服务端 MasteryQuery.levelOf 的档位一一对应 */
+const MASTERY_LABEL = {
+  MASTERED: '已掌握',
+  SHAKY: '凑合',
+  WEAK: '薄弱',
+  PROBING: '测过 1 次',
+  UNTESTED: '未测'
+}
+
+function masteryLabel(m) {
+  return m && m.level ? MASTERY_LABEL[m.level] || '' : ''
+}
+
+/** chip 的悬浮说明：前置是谁 + 这一点的自测战绩 */
+function masteryTitle(step) {
+  const base = step.dependsOn && step.dependsOn.length ? '先学：' + step.dependsOn.join('、') : '没有前置'
+  const m = step.mastery
+  if (!m || m.level === 'UNTESTED') return base + '（尚未测过）'
+  return base + `（自测 ${m.correct}/${m.total}，${masteryLabel(m)}）`
+}
+
+/** 路径覆盖：目标有几个前置已测、已掌握，让「先学什么」能看进度 */
+const pathProgress = computed(() => {
+  const p = path.value
+  if (!p) return null
+  return { tested: p.testedSteps ?? 0, mastered: p.masteredSteps ?? 0, total: p.steps.length }
+})
+
 /** 同名概念在别处也用得上，抽成函数而不是在模板里拼字符串 */
 function conceptPath(name) {
   return `/concepts/${encodeURIComponent(name)}`
@@ -149,6 +177,9 @@ watch(conceptName, load)
         <h2>
           学它之前，先学这些 <span class="count">{{ path?.prerequisiteCount ?? 0 }}</span>
           <span class="path-sub">沿 DEPENDS_ON 依赖边倒推，不调用大模型</span>
+          <span v-if="pathProgress" class="path-progress">
+            已掌握 {{ pathProgress.mastered }} · 已测 {{ pathProgress.tested }} · 共 {{ pathProgress.total }}
+          </span>
         </h2>
 
         <p v-if="pathLoading" class="tip">正在倒推依赖链…</p>
@@ -162,14 +193,35 @@ watch(conceptName, load)
             <li v-for="(steps, lv) in pathLevels" :key="lv" class="level-row">
               <span class="level-badge" :class="'lv-' + Math.min(lv, 4)">第 {{ lv + 1 }} 步</span>
               <span class="level-chips">
-                <button v-for="s in steps" :key="s.name" class="rel-chip"
-                        :title="s.dependsOn.length ? '先学：' + s.dependsOn.join('、') : '没有前置'"
-                        @click="openConcept(s.name)">{{ s.name }}</button>
+                <button
+                  v-for="s in steps"
+                  :key="s.name"
+                  class="rel-chip"
+                  :class="'st-' + ((s.mastery && s.mastery.level) || 'UNTESTED').toLowerCase()"
+                  :title="masteryTitle(s)"
+                  @click="openConcept(s.name)"
+                >
+                  {{ s.name }}
+                  <i v-if="s.mastery && s.mastery.level !== 'UNTESTED'" class="st-dot">
+                    {{ masteryLabel(s.mastery) }}
+                  </i>
+                </button>
               </span>
             </li>
             <li class="level-row level-row-target">
               <span class="level-badge lv-target">目标</span>
-              <span class="level-chips"><span class="rel-chip target-chip">{{ conceptName }}</span></span>
+              <span class="level-chips">
+                <span
+                  class="rel-chip target-chip"
+                  :class="'st-' + ((path.targetMastery && path.targetMastery.level) || 'UNTESTED').toLowerCase()"
+                  :title="masteryTitle({ mastery: path.targetMastery, dependsOn: [] })"
+                >
+                  {{ conceptName }}
+                  <i v-if="path.targetMastery && path.targetMastery.level !== 'UNTESTED'" class="st-dot">
+                    {{ masteryLabel(path.targetMastery) }}
+                  </i>
+                </span>
+              </span>
             </li>
           </ol>
 
@@ -330,6 +382,29 @@ watch(conceptName, load)
   font-weight: 400;
   font-size: 12px;
   color: var(--color-text-faint);
+}
+
+.path-progress {
+  margin-left: 8px;
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--color-primary);
+  background: #eef3fa;
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+
+/* 掌握度着色：只在「测过」的概念上有底色，未测保持中性 */
+.rel-chip.st-mastered { background: #e9f6ef; border-color: #b7dfc6; color: #2f6a4a; }
+.rel-chip.st-shaky   { background: #fdf6e4; border-color: #ecd79a; color: #7a5c1e; }
+.rel-chip.st-weak    { background: #fdeeea; border-color: #f0c2b4; color: #8a3b28; }
+.rel-chip.st-probing { background: #eef3fa; border-color: #c9d9ec; color: #2f4a6d; }
+
+.st-dot {
+  margin-left: 5px;
+  font-style: normal;
+  font-size: 11px;
+  opacity: 0.75;
 }
 
 .level-list {
