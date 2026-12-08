@@ -1121,7 +1121,7 @@ function drawGraph({ resetView = false } = {}) {
           // 簇内短、簇间长：这是「分区」和「不分簇」最大的区别，靠距离差把两块拉开
           .distance(l => (clustered ? (sameCluster(l) ? 38 : 220) : 120))
           .strength(l => (clustered ? (sameCluster(l) ? 0.9 : 0.01) : 1)))
-      .force('charge', d3.forceManyBody().strength(clustered ? -90 : -400))   // 负值 = 互相排斥
+      .force('charge', d3.forceManyBody().strength(clustered ? -42 : -400))   // 负值 = 互相排斥
       .force('collide', d3.forceCollide().radius(d => nodeRadius(d) + 4))
       .force('x', clustered
           ? d3.forceX(d => anchorOf(d).x).strength(anchorStrength)
@@ -1130,15 +1130,7 @@ function drawGraph({ resetView = false } = {}) {
           ? d3.forceY(d => anchorOf(d).y).strength(anchorStrength)
           : d3.forceY(height / 2).strength(0.05))
 
-  if (clustered) {
-    // 仿真过程中点一直在动，凸包跟着抖没意义：停下来再画
-    simulation.on('end', () => {
-      // 先把点压回画布（字号不变），再按压缩后的坐标画凸包与簇名
-      normalizeLayout()
-      paintHulls()
-      fitOnNextEnd = false
-    })
-  } else if (hullGroup) {
+  if (!clustered && hullGroup) {
     hullGroup.selectAll('*').remove()
     clusterLabelEl?.selectAll('*').remove()
   }
@@ -1206,15 +1198,33 @@ function drawGraph({ resetView = false } = {}) {
       .style('pointer-events', 'none')
 
   // ---------- 每帧更新位置 ----------
-  simulation.on('tick', () => {
-    // 不夹位置：夹在小矩形里会把节点挤成一列「珠子」。分区靠「短簇内链 + 锚点」实现，
-    // 节点仍可越过格子边界一点，换来的形状是有机的团块
+  // 把节点对象上的坐标刷到 DOM。tick 用一次，仿真结束后归一化完还要再用一次
+  const syncPositions = () => {
     link
         .attr('x1', d => d.source.x).attr('y1', d => d.source.y)
         .attr('x2', d => d.target.x).attr('y2', d => d.target.y)
     node.attr('cx', d => d.x).attr('cy', d => d.y)
     label.attr('x', d => d.x).attr('y', d => d.y)
+  }
+
+  simulation.on('tick', () => {
+    // 不夹位置：夹在小矩形里会把节点挤成一列「珠子」。分区靠「短簇内链 + 锚点」实现，
+    // 节点仍可越过格子边界一点，换来的形状是有机的团块
+    syncPositions()
   })
+
+  if (clustered) {
+    // 仿真过程中点一直在动，凸包跟着抖没意义：停下来再画
+    simulation.on('end', () => {
+      // 先把点等比压回画布（字号不变），再同步 DOM、画凸包、按最终位置重算标签。
+      // 漏掉 syncPositions 的症状：节点还停在画布外，凸包已经在画布里
+      normalizeLayout()
+      syncPositions()
+      paintHulls()
+      applyLabelFilter()
+      fitOnNextEnd = false
+    })
+  }
 
   // 新生成的 DOM 默认全亮，重画后要把图例过滤状态与掌握度外圈重新套一遍
   applyNodeColors()
@@ -1241,7 +1251,7 @@ function resetZoom() {
  * 等于看不清），而按坐标等比压缩只缩小「点与点的距离」，字号不变。
  * 只缩不放：内容本来就小于画布时 k=1，不做任何改动。
  */
-function normalizeLayout(padding = 62) {
+function normalizeLayout(padding = 36) {
   const el = svgRef.value
   if (!el || !drawnNodes.length) return
   const pts = drawnNodes.filter(n => n.x != null && n.y != null)
