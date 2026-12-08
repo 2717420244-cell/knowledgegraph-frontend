@@ -38,3 +38,29 @@ export function topicColorOf(topicId) {
   if (topicId == null || topicId < 0) return UNASSIGNED_COLOR
   return TOPIC_COLORS[topicId % TOPIC_COLORS.length]
 }
+/**
+ * 掌握度配色：图谱页「按掌握度着色」与统计页掌握度条共用。
+ *
+ * 五档语义来自后端 `MasteryQuery`（MASTERED / SHAKY / WEAK / PROBING）加前端补的 UNTESTED：
+ * 「未测」必须单独一档——把它混进「薄弱」会让整张图看起来一片红，
+ * 而真实情况是「大部分概念根本没考过」，这两件事对用户的行动含义完全不同。
+ */
+export const MASTERY_COLORS = {
+  MASTERED: '#3f9e6a',
+  SHAKY: '#e8b44a',
+  WEAK: '#d9534f',
+  PROBING: '#9aa4af',
+  UNTESTED: '#c9d2db'
+}
+
+export const MASTERY_LABELS = {
+  MASTERED: '掌握',
+  SHAKY: '凑合',
+  WEAK: '薄弱',
+  PROBING: '待测',
+  UNTESTED: '未测'
+}
+
+export function masteryColorOf(level) {
+  return MASTERY_COLORS[level] || MASTERY_COLORS.UNTESTED
+}

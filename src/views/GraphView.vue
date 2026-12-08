@@ -17,7 +17,8 @@ import {
   exportGraph
 } from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
-import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf } from '@/constants/colors'
+import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf } from '@/constants/colors'
+import { getReviewMastery } from '@/api/review'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
@@ -306,15 +307,24 @@ let zoomTarget = null
 // 被隐藏的标签集合（点击图例切换）
 const hiddenLabels = ref(new Set())
 
-// ==================== 按主题着色（聚簇）====================
-/** 'label' = 按实体类型（默认），'topic' = 按聚簇主题 */
+// ==================== 着色模式：类型 / 主题 / 掌握度 ====================
+/**
+ * 'label' = 按实体类型（默认）；'topic' = 按聚簇主题；'mastery' = 按答题记录。
+ *
+ * 掌握度原本只在统计页上有一张图，和图谱是两套东西：用户看见「Harness 薄弱」还得自己
+ * 回图谱里找 Harness。放到同一张图上之后，「哪一块没吃透」才和「它连着谁」在同一个视野里。
+ */
 const colorMode = ref('label')
 /** 概念名 → 主题 id，切到主题模式时才拉一次 */
 let topicAssignments = null
+/** 概念名 → 掌握度记录（{ name, total, correct, rate, level }），切到掌握度模式时才拉一次 */
+let masteryByName = null
+/** 掌握度汇总（已测/总数），给工具栏提示与图例用 */
+const masterySummary = ref(null)
 
-async function toggleColorMode() {
-  const next = colorMode.value === 'label' ? 'topic' : 'label'
-  if (next === 'topic' && !topicAssignments) {
+async function setColorMode(mode) {
+  if (colorMode.value === mode) return
+  if (mode === 'topic' && !topicAssignments) {
     try {
       const data = await getTopics()
       topicAssignments = data.assignments || {}
@@ -323,23 +333,58 @@ async function toggleColorMode() {
       return
     }
   }
-  colorMode.value = next
+  if (mode === 'mastery' && !masteryByName) {
+    try {
+      const data = await getReviewMastery()
+      masteryByName = new Map()
+      for (const item of data.testedConcepts || []) {
+        masteryByName.set(item.name, item)
+      }
+      masterySummary.value = data
+    } catch (e) {
+      ui.toast('加载掌握度失败：' + (e.message || '未知错误'), 'error')
+      return
+    }
+  }
+  colorMode.value = mode
   applyNodeColors()
+  // 掌握度模式要压暗未测节点，这一步在 applyLabelFilter 里，必须一起刷
+  applyLabelFilter()
 }
 
-/** 节点填充色：主题模式看 assignments，其余按实体类型 */
+/** 节点填充色：主题模式看 assignments，掌握度模式看答题记录，其余按实体类型 */
 function nodeFill(d) {
   if (colorMode.value === 'topic') {
     const topicId = topicAssignments?.[d.name]
     return topicColorOf(topicId == null ? -1 : topicId)
   }
+  if (colorMode.value === 'mastery') {
+    return masteryColorOf(masteryByName?.get(d.name)?.level)
+  }
   return colorOf(d.label)
+}
+
+/** 当前节点在掌握度模式下的记录（没测过返回 null） */
+function masteryOf(name) {
+  return masteryByName?.get(name) || null
+}
+
+/** 去练这一块：带上概念名跳自测页，出题会聚焦到它的邻域 */
+function practiceConcept(name) {
+  router.push(`/review?focus=${encodeURIComponent(name)}`)
 }
 
 /** 只重刷已画节点的填充色，不重跑力学仿真（画面不跳） */
 function applyNodeColors() {
   if (!svgRef.value) return
-  d3.select(svgRef.value).selectAll('circle').attr('fill', nodeFill)
+  d3.select(svgRef.value).selectAll('circle')
+      .attr('fill', nodeFill)
+      // 测过的节点外圈带掌握度色：不进「掌握度」模式也能一眼看到「这几个是考过的」
+      .attr('stroke', d => {
+        const m = masteryOf(d.name)
+        return m ? masteryColorOf(m.level) : '#fff'
+      })
+      .attr('stroke-width', d => (masteryOf(d.name) ? 3 : 2))
 }
 
 /** 图例点击：隐藏/显示某类实体 */
@@ -399,10 +444,18 @@ function applyLabelFilter() {
   const linkSel = svg.selectAll('g > line')
   const labelSel = svg.selectAll('text')
 
+  // 掌握度模式下没考过的节点压暗：演示数据里 411 个概念才测过 10 个，
+  // 不压暗的话「已测的 10 个」淹没在一片同色里，看不出重点是哪儿
+  const masteryFade = d => (colorMode.value === 'mastery' && !masteryOf(d.name)) ? 0.6 : 1
+
   nodeSel
-      .style('opacity', d => isNodeVisible(d) ? 1 : 0.08)
+      .style('opacity', d => isNodeVisible(d) ? masteryFade(d) : 0.08)
       .style('pointer-events', d => isNodeVisible(d) ? 'auto' : 'none')
-  labelSel.style('opacity', d => isNodeVisible(d) && isLabelNode(d) ? 1 : 0)
+  labelSel.style('opacity', d => {
+    if (!isNodeVisible(d) || !isLabelNode(d)) return 0
+    // 掌握度模式下未测节点的标签压到 0.45：还读得出来是谁，但不再抢已测节点的注意力
+    return masteryFade(d) < 1 ? 0.45 : 1
+  })
   linkSel.style('opacity', d => {
     const visible = isNodeVisible(d.source) && isNodeVisible(d.target)
     return visible ? 0.6 : 0.03
@@ -441,6 +494,18 @@ onMounted(async () => {
   await loadOverview()
   loadRelations()
   observeCanvasResize()
+  // 预先拉一次掌握度：节点外圈的「考过没有」不依赖用户切到掌握度模式
+  try {
+    const data = await getReviewMastery()
+    masteryByName = new Map()
+    for (const item of data.testedConcepts || []) {
+      masteryByName.set(item.name, item)
+    }
+    masterySummary.value = data
+    applyNodeColors()
+  } catch (e) {
+    // 拉不到就当「全部未测」，不影响看图
+  }
 })
 
 onUnmounted(() => {
@@ -770,7 +835,8 @@ function drawGraph({ resetView = false } = {}) {
     label.attr('x', d => d.x).attr('y', d => d.y)
   })
 
-  // 新生成的 DOM 默认全亮，重画后要把图例过滤状态重新套一遍
+  // 新生成的 DOM 默认全亮，重画后要把图例过滤状态与掌握度外圈重新套一遍
+  applyNodeColors()
   applyLabelFilter()
   applyEdgeSelection()
 }
@@ -824,19 +890,16 @@ function dragBehavior() {
       />
       <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
-      <button
-          class="btn"
-          :class="{ active: colorMode === 'topic' }"
-          :disabled="loading || nodeCount === 0"
-          :title="colorMode === 'label' ? '切换为按主题聚簇着色' : '切换回按实体类型着色'"
-          @click="toggleColorMode"
-      >
-        {{ colorMode === 'label' ? '按主题着色' : '按类型着色' }}
-      </button>
+      <div class="seg" role="group" aria-label="着色方式">
+        <button :class="{ active: colorMode === 'label' }" :disabled="loading || nodeCount === 0" @click="setColorMode('label')">类型</button>
+        <button :class="{ active: colorMode === 'topic' }" :disabled="loading || nodeCount === 0" @click="setColorMode('topic')">主题</button>
+        <button :class="{ active: colorMode === 'mastery' }" :disabled="loading || nodeCount === 0"
+                title="按答题记录给节点上色：绿=掌握、黄=凑合、红=薄弱、灰=未测" @click="setColorMode('mastery')">掌握度</button>
+      </div>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphPng">导出 PNG</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphJson">导出 JSON</button>
       <span class="spacer"></span>
-      <span class="hint-text">单击查看详情 · 双击展开邻居 · 点连线可纠错 · 滚轮缩放</span>
+      <span class="hint-text">{{ colorMode === 'mastery' ? `颜色 = 掌握度 · 已测 ${masterySummary?.testedCount ?? 0} / ${masterySummary?.conceptCount ?? 0} 个概念 · 灰 = 还没考过` : '单击查看详情 · 双击展开邻居 · 点连线可纠错 · 滚轮缩放' }}</span>
     </div>
 
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
@@ -861,6 +924,25 @@ function dragBehavior() {
           在独立页面打开 →
         </button>
         <p class="desc">{{ selectedNode.description || '暂无描述' }}</p>
+
+        <!-- 掌握度：把「这个点考得怎么样」放进节点详情，和图上的颜色互为解释 -->
+        <div class="mastery-row" :class="'lv-' + (masteryOf(selectedNode.name)?.level || 'UNTESTED')">
+          <span class="mastery-tag">
+            {{ masteryOf(selectedNode.name) ? MASTERY_LABELS[masteryOf(selectedNode.name).level] : '未测' }}
+          </span>
+          <template v-if="masteryOf(selectedNode.name)">
+            <span class="mastery-text">
+              测过 {{ masteryOf(selectedNode.name).total }} 次 · 对 {{ masteryOf(selectedNode.name).correct }} 次
+              · 正确率 {{ Math.round(masteryOf(selectedNode.name).rate * 100) }}%
+            </span>
+          </template>
+          <template v-else>
+            <span class="mastery-text">还没有关于它的答题记录</span>
+          </template>
+          <button class="mini-btn" @click="practiceConcept(selectedNode.name)">
+            {{ masteryOf(selectedNode.name) ? '再练几道' : '去测一组' }}
+          </button>
+        </div>
 
         <h4>关联知识点</h4>
         <ul>
@@ -914,7 +996,7 @@ function dragBehavior() {
             <i :style="{ background: LABEL_COLORS[label] }"></i>{{ label }}
           </span>
         </template>
-        <template v-else>
+        <template v-else-if="colorMode === 'topic'">
           <!-- 主题模式下实体过滤仍可点；颜色图例改为说明——32 个主题列不下，明细在「主题」页 -->
           <span
               v-for="label in GRAPH_LABELS"
@@ -927,6 +1009,17 @@ function dragBehavior() {
             {{ label }}
           </span>
           <span class="legend-note">颜色 = 主题聚簇，明细见「主题」页 · 灰色 = 未归类</span>
+        </template>
+        <template v-else>
+          <!-- 掌握度模式：颜色说明 + 与统计页对齐的数字，避免「图上一片灰但不知道为什么」-->
+          <span v-for="(text, level) in MASTERY_LABELS" :key="level" class="legend-item static">
+            <i :style="{ background: MASTERY_COLORS[level] }"></i>{{ text }}
+          </span>
+          <span class="legend-note">
+            已测 {{ masterySummary?.testedCount ?? 0 }} / {{ masterySummary?.conceptCount ?? 0 }} 个概念
+            · 正确率 {{ Math.round((masterySummary?.correctRate ?? 0) * 100) }}%（{{ masterySummary?.correctAnswers ?? 0 }}/{{ masterySummary?.totalAnswers ?? 0 }}）
+            · 没考过的概念显示为灰色，点节点可「去练这一块」
+          </span>
         </template>
       </div>
     </div>
@@ -1272,4 +1365,31 @@ function dragBehavior() {
 @media (max-width: 560px) {
   .search { flex: 1 1 140px; width: auto; min-width: 0; }
 }
-</style>
+/* 着色方式：三个小按钮代替原来的「按主题着色」切换，一次看清有几种看法 */
+.seg { display: inline-flex; border: 1px solid var(--color-border); border-radius: 9px; overflow: hidden; background: #fff; }
+.seg button {
+  border: 0; background: transparent; padding: 0 12px; height: 32px;
+  font-size: 13px; color: var(--color-text-sub); cursor: pointer;
+}
+.seg button + button { border-left: 1px solid var(--color-border); }
+.seg button:hover { background: var(--color-surface-2); color: var(--color-primary); }
+.seg button.active { background: var(--color-primary); color: #fff; }
+
+/* 图例里不可点的纯色说明项（掌握度/主题模式用） */
+.legend-item.static { cursor: default; }
+.legend-item.static:hover { background: transparent; }
+
+/* 抽屉里的掌握度行：颜色与图上节点同源，看一眼就知道「这个点的红是不是真的」 */
+.mastery-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 10px 0 4px; padding: 8px 10px; border-radius: 9px;
+  background: #f7f9fc; border: 1px solid var(--color-border); font-size: 12px;
+}
+.mastery-tag { padding: 1px 8px; border-radius: 999px; color: #fff; font-weight: 600; }
+.mastery-row.lv-MASTERED .mastery-tag { background: #3f9e6a; }
+.mastery-row.lv-SHAKY .mastery-tag { background: #e8b44a; }
+.mastery-row.lv-WEAK .mastery-tag { background: #d9534f; }
+.mastery-row.lv-PROBING .mastery-tag { background: #9aa4af; }
+.mastery-row.lv-UNTESTED .mastery-tag { background: #b9c2cc; }
+.mastery-text { color: var(--color-text-sub); }
+.mastery-row .mini-btn { margin-left: auto; }</style>
