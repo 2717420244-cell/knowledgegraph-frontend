@@ -4,6 +4,6 @@ import request from './request'
 export const login = (username, password) =>
   request.post('/auth/login', { username, password })
 
-/** 注册 */
-export const register = (username, password) =>
-  request.post('/auth/register', { username, password })
+/** 注册：email 选填，后端按 @Email 校验 */
+export const register = (username, password, email) =>
+  request.post('/auth/register', { username, password, email: email || undefined })

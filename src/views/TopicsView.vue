@@ -156,41 +156,48 @@ function openConcept(name) {
 }
 
 .cards {
-  display: flex;
-  gap: 12px;
-  margin: 0 20px 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+  margin: 0 24px 18px;
 }
 .card {
-  flex: 1;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  padding: 15px 17px;
+  box-shadow: var(--shadow-sm);
+  transition: transform .16s ease, box-shadow .16s ease;
 }
+.card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
 .card .num {
-  font-size: 24px;
+  font-size: 27px;
   font-weight: 700;
-  color: var(--color-text);
+  line-height: 1.25;
+  color: var(--color-primary-dark);
   font-variant-numeric: tabular-nums;
 }
-.card .name { font-size: 12px; color: var(--color-text-secondary); margin-top: 2px; }
-.card .hint { font-size: 11px; color: var(--color-text-faint); margin-top: 4px; }
+.card .name { font-size: 12.5px; color: var(--color-text-muted); margin-top: 2px; }
+.card .hint { font-size: 11.5px; color: var(--color-text-faint); margin-top: 4px; line-height: 1.5; }
 
-.list { margin: 0 20px 16px; }
+.list { margin: 0 24px 18px; }
 .topic {
+  position: relative;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  margin-bottom: 8px;
+  border-radius: 12px;
+  margin-bottom: 9px;
   overflow: hidden;
+  transition: border-color .15s ease, box-shadow .16s ease, transform .16s ease;
 }
-.topic.open { border-color: var(--color-primary); }
+.topic:hover { border-color: #d5dce6; box-shadow: var(--shadow-sm); }
+.topic.open { border-color: var(--color-primary); box-shadow: var(--shadow-md); }
 .topic-head {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 12px;
+  padding: 13px 16px;
   background: none;
   border: none;
   cursor: pointer;
@@ -206,7 +213,7 @@ function openConcept(name) {
   flex: 0 0 auto;
 }
 .topic-dot.small { width: 8px; height: 8px; }
-.topic-name { font-size: 14px; font-weight: 600; color: var(--color-text); }
+.topic-name { font-size: 15px; font-weight: 650; color: var(--color-text); }
 .topic-size { font-size: 12px; color: var(--color-text-secondary); }
 .topic-leaf {
   font-size: 11px;

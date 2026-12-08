@@ -80,6 +80,15 @@ function fileTypeText(type) {
   return type || '未知类型'
 }
 
+/** 卡片上的日期：取到分钟即可，满屏秒级时间戳只是噪声 */
+function formatDate(value) {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = n => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 /**
  * 有笔记在解析中就每 4 秒刷新一次列表，全部解析完自动停。
  */
@@ -460,31 +469,31 @@ async function importFiles(files) {
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
 
     <div class="list">
-      <div v-for="note in notes" :key="note.id" class="note-card">
-        <div class="note-main">
-          <h3>
-            <RouterLink class="note-title-link" :to="`/notes/${note.id}`">{{ note.title }}</RouterLink>
-          </h3>
-          <p class="excerpt">{{ plainExcerpt(note.content, 110) }}</p>
-          <p class="meta">
-            <span class="badge" :class="note.status">{{ statusText(note.status) }}</span>
-            <span>{{ fileTypeText(note.fileType) }}</span>
-            <span>{{ new Date(note.createdAt).toLocaleString() }}</span>
-          </p>
-        </div>
-        <div class="actions">
-          <button
-              class="btn primary"
-              :disabled="isParsing(note)"
-              @click="parse(note)"
-          >
-            {{ isParsing(note) ? '解析中...' : '解析' }}
+      <article v-for="note in notes" :key="note.id" class="note-card">
+        <header class="note-meta-row">
+          <span class="badge" :class="note.status">
+            <i class="dot" />{{ statusText(note.status) }}
+          </span>
+          <span class="meta-item">{{ fileTypeText(note.fileType) }}</span>
+          <span class="meta-item">{{ formatDate(note.createdAt) }}</span>
+        </header>
+
+        <h3 class="note-title">
+          <RouterLink class="note-title-link" :to="`/notes/${note.id}`">{{ note.title }}</RouterLink>
+        </h3>
+
+        <p class="excerpt">{{ plainExcerpt(note.content, 150) }}</p>
+
+        <footer class="actions">
+          <button class="btn primary sm" :disabled="isParsing(note)" @click="parse(note)">
+            {{ isParsing(note) ? '解析中…' : '解析' }}
           </button>
-          <button class="btn" @click="openEdit(note)">编辑</button>
-          <button class="btn" @click="exportNote(note)">导出</button>
-          <button class="btn danger" :disabled="isParsing(note)" @click="remove(note)">删除</button>
-        </div>
-      </div>
+          <button class="btn ghost sm" @click="openEdit(note)">编辑</button>
+          <button class="btn ghost sm" @click="exportNote(note)">导出</button>
+          <span class="spacer" />
+          <button class="btn danger sm" :disabled="isParsing(note)" @click="remove(note)">删除</button>
+        </footer>
+      </article>
 
       <div v-if="!loading && notes.length === 0 && !importing" class="empty">
         <template v-if="searching">
@@ -609,26 +618,49 @@ async function importFiles(files) {
 .list {
   flex: 1;
   overflow-y: auto;
-  padding: 20px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  align-content: start;
+  gap: 16px;
+  padding: 22px 24px;
   background: var(--color-bg);
 }
 .note-card {
   display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 16px 20px;
-  margin-bottom: 12px;
+  flex-direction: column;
+  padding: 16px 18px 14px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease;
 }
-.note-main { flex: 1; min-width: 0; }
-.note-main h3 {
-  margin-bottom: 6px;
-  font-size: 16px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.note-card:hover {
+  transform: translateY(-2px);
+  border-color: #d5dce6;
+  box-shadow: var(--shadow-md);
+}
+.note-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+.meta-item { display: inline-flex; align-items: center; }
+.meta-item + .meta-item::before {
+  content: '';
+  width: 1px;
+  height: 10px;
+  margin-right: 10px;
+  background: var(--color-border-strong);
+}
+.note-title {
+  margin: 0 0 8px;
+  font-size: 15.5px;
+  font-weight: 650;
+  line-height: 1.45;
 }
 
 /* 标题是进入阅读页的入口：给它一个链接外观，但不要默认蓝色下划线 */
@@ -641,14 +673,14 @@ async function importFiles(files) {
   text-decoration: underline;
 }
 
-/* 两行正文摘要：让列表本身就能看出笔记写了什么，不必逐篇点开 */
+/* 三行正文摘要：让列表本身就能看出笔记写了什么，不必逐篇点开 */
 .excerpt {
-  margin: 0 0 8px;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--color-text-faint);
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--color-text-muted);
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -661,19 +693,43 @@ async function importFiles(files) {
   flex-wrap: wrap;
 }
 .badge {
-  padding: 2px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px 3px 7px;
   font-size: 11px;
-  color: #666;
-  background: #eee;
-  border-radius: 10px;
+  font-weight: 550;
+  color: #5b6673;
+  background: #eef1f5;
+  border-radius: 999px;
+}
+.badge .dot {
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  opacity: .8;
 }
 .badge.parsed { color: #3c7a2e; background: #e3f2e1; }
 .badge.draft { color: #96680f; background: #fff3d6; }
 .badge.parsing { color: #2f6fa8; background: #e6f0fb; }
 
-.actions { display: flex; gap: 8px; flex-shrink: 0; }
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+.btn.sm {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
 
 .empty {
+  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -713,10 +769,7 @@ async function importFiles(files) {
   .hint-text { display: none; }
 }
 @media (max-width: 720px) {
-  .list { padding: 12px; }
-  .note-card { flex-wrap: wrap; gap: 10px; padding: 14px 16px; }
-  .note-main h3 { white-space: normal; }
-  .actions { width: 100%; }
+  .list { grid-template-columns: 1fr; padding: 12px 14px; gap: 12px; }
   .actions .btn { flex: 1; }
 }
 </style>

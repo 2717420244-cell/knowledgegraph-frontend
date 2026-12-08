@@ -336,9 +336,9 @@ onMounted(() => {
 }
 .settings-body {
   width: 100%;
-  max-width: 980px;
+  max-width: 1040px;
   margin: 0 auto;
-  padding: 16px 20px 60px;
+  padding: 22px 24px 64px;
   box-sizing: border-box;
 }
 
@@ -349,16 +349,24 @@ onMounted(() => {
 .card .tip { padding: 8px 12px; border-radius: var(--radius-sm); }
 
 .card {
-  margin-top: 12px;
-  padding: 16px;
+  margin-top: 16px;
+  padding: 20px 22px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
+  border-radius: 16px;
+  box-shadow: var(--shadow-sm);
 }
 .card:first-child { margin-top: 0; }
 .danger-zone { border-color: var(--color-danger-border); }
-.card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-.card-head h3 { margin: 0; font-size: 15px; }
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+.card-head h3 { margin: 0; font-size: 16px; font-weight: 650; }
 .badge { padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #eef2f6; color: #5b6b7c; }
 .badge.custom { background: #fff4e5; color: #a8621b; }
 .hint { margin: 6px 0 12px; font-size: 12.5px; line-height: 1.7; color: var(--color-text-secondary); }
@@ -369,16 +377,21 @@ onMounted(() => {
 .form-row input {
   flex: 1;
   min-width: 0;
-  padding: 7px 10px;
-  font-size: 13px;
+  height: 36px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  color: var(--color-text);
+  background: var(--color-surface-2);
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
 }
 .form-row input:disabled { background: #f7f8fa; color: #98a2b3; }
 .form-row input:focus {
   outline: none;
-  border-color: #7fa7d8;
-  box-shadow: 0 0 0 3px rgba(127, 167, 216, 0.15);
+  background: var(--color-surface);
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(50, 104, 168, .14);
 }
 .hint-inline { font-size: 12px; color: #98a2b3; }
 .form-actions { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
@@ -386,15 +399,19 @@ onMounted(() => {
 .editor {
   width: 100%;
   min-height: 320px;
-  padding: 12px;
+  max-height: 420px;
+  padding: 14px 16px;
   resize: vertical;
   box-sizing: border-box;
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.7;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.75;
   white-space: pre-wrap;
+  color: #26313c;
+  background: var(--color-surface-2);
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
+  border-radius: 10px;
+  overflow-y: auto;
 }
 .editor:focus {
   outline: none;

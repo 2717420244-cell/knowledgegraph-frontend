@@ -102,30 +102,38 @@ function renderCharts() {
   renderRadar()
 }
 
-/** 实体类型饼图 */
+/**
+ * 实体类型分布：用横向条形而不是饼图。
+ * 抽取器目前几乎只产出 Concept，饼图会变成一整圈同色（或一个切片），条形还能读出「只有一类」这件事。
+ */
 function renderLabelPie() {
   const el = labelRef.value
   if (!el) return
   labelChart?.dispose()
   labelChart = echarts.init(el)
 
-  const data = (stats.value.labelStats || []).map(item => ({
+  const rows = (stats.value.labelStats || []).map(item => ({
     name: item.label,
     value: item.count,
-    itemStyle: { color: LABEL_COLORS[item.label] || FALLBACK_COLOR }
+    itemStyle: { color: LABEL_COLORS[item.label] || FALLBACK_COLOR, borderRadius: [0, 4, 4, 0] }
   }))
   labelChart.setOption({
     title: { text: '实体类型分布', left: 'center', textStyle: { fontSize: 14 } },
-    tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    grid: { left: 76, right: 46, top: 46, bottom: 18 },
+    xAxis: { type: 'value', axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: '#eef1f5' } } },
+    yAxis: {
+      type: 'category',
+      data: rows.map(r => r.name),
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: { color: '#45515f' }
+    },
     series: [{
-      type: 'pie',
-      radius: ['40%', '65%'],
-      center: ['50%', '55%'],
-      data,
-      label: { formatter: '{b}\n{c}' },
-      emphasis: {
-        itemStyle: { shadowBlur: 10, shadowOffsetX: 0, shadowColor: 'rgba(0,0,0,0.3)' }
-      }
+      type: 'bar',
+      data: rows,
+      barMaxWidth: 26,
+      label: { show: true, position: 'right', color: '#45515f', fontWeight: 600 }
     }]
   })
 }
@@ -301,6 +309,17 @@ function topicSeg(topic, count) {
   return ((count || 0) / tested) * 100 + '%'
 }
 
+/**
+ * 待巩固列表：只挑「真的答错过」的概念。
+ * 后端 weakConcepts 的语义是「所有非 MASTERED」，包含只答对过一次的探针记录，
+ * 全部照搬会出现「待巩固 · 100%」这种自相矛盾的标签。
+ */
+const weakChips = computed(() =>
+  (mastery.value?.weakConcepts || [])
+    .filter(c => (c.rate || 0) < 0.5 && (c.total || 0) >= 1)
+    .slice(0, 8)
+)
+
 function percent(value) {
   return Math.round((value || 0) * 100) + '%'
 }
@@ -334,22 +353,64 @@ function openConcept(name) {
     <template v-if="stats">
       <!-- 规模数字卡片 -->
       <div class="cards">
-        <div class="card">
-          <div class="num">{{ stats.nodeCount }}</div>
-          <div class="name">知识点总数</div>
+        <div class="card stat">
+          <span class="stat-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <circle cx="12" cy="12" r="2.4" />
+              <circle cx="5" cy="6" r="1.8" />
+              <circle cx="19" cy="6" r="1.8" />
+              <circle cx="5" cy="18" r="1.8" />
+              <circle cx="19" cy="18" r="1.8" />
+              <path d="M6.6 7.2 10.2 10.6M17.4 7.2 13.8 10.6M6.6 16.8 10.2 13.4M17.4 16.8 13.8 13.4" />
+            </svg>
+          </span>
+          <div class="stat-body">
+            <div class="name">知识点总数</div>
+            <div class="num">{{ stats.nodeCount }}</div>
+            <div class="hint">图谱里被抽取出来的概念</div>
+          </div>
         </div>
-        <div class="card">
-          <div class="num">{{ stats.relationCount }}</div>
-          <div class="name">关系总数</div>
+
+        <div class="card stat">
+          <span class="stat-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <path d="M5 12h14M13 6l6 6-6 6" />
+            </svg>
+          </span>
+          <div class="stat-body">
+            <div class="name">关系总数</div>
+            <div class="num">{{ stats.relationCount }}</div>
+            <div class="hint">依赖、属于、被使用……带类型</div>
+          </div>
         </div>
-        <div class="card isolated">
-          <div class="num">{{ stats.isolatedNodeCount }}</div>
-          <div class="name">孤立节点数</div>
-          <div class="hint">孤立节点 = 知识断层，建议补笔记把它们连起来</div>
+
+        <div class="card stat" :class="{ healthy: stats.isolatedNodeCount === 0 }">
+          <span class="stat-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <path d="M12 3v6M12 15v6M3 12h6M15 12h6" />
+              <circle cx="12" cy="12" r="2.2" />
+            </svg>
+          </span>
+          <div class="stat-body">
+            <div class="name">孤立节点数</div>
+            <div class="num">{{ stats.isolatedNodeCount }}</div>
+            <div class="hint">
+              {{ stats.isolatedNodeCount === 0 ? '没有完全孤立的概念，连接良好' : '孤立节点 = 知识断层，建议补笔记把它们连起来' }}
+            </div>
+          </div>
         </div>
-        <div class="card">
-          <div class="num">{{ stats.topNodes?.[0]?.degree ?? 0 }}</div>
-          <div class="name">最高节点度数</div>
+
+        <div class="card stat">
+          <span class="stat-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+            </svg>
+          </span>
+          <div class="stat-body">
+            <div class="name">最高节点度数</div>
+            <div class="num">{{ stats.topNodes?.[0]?.degree ?? 0 }}</div>
+            <div class="hint">{{ stats.topNodes?.[0]?.name ? '中心概念：' + stats.topNodes[0].name : '还没有概念' }}</div>
+          </div>
         </div>
       </div>
 
@@ -463,10 +524,10 @@ function openConcept(name) {
             <span class="m-rate">累计正确率 <b>{{ percent(mastery.correctRate) }}</b></span>
           </div>
 
-          <div v-if="mastery.weakConcepts && mastery.weakConcepts.length" class="m-weak">
+          <div v-if="weakChips.length" class="m-weak">
             <span class="m-weak-label">待巩固</span>
             <button
-              v-for="item in mastery.weakConcepts.slice(0, 8)"
+              v-for="item in weakChips"
               :key="'weak-' + item.name"
               class="m-chip"
               @click="openConcept(item.name)"
@@ -474,7 +535,9 @@ function openConcept(name) {
               {{ item.name }}<i>{{ percent(item.rate) }}</i>
             </button>
           </div>
-          <p v-else class="gap-ok">还没有测出薄弱概念——去自测一轮，这里就有数据了</p>
+          <p v-else class="gap-ok">
+            {{ mastery.testedCount ? '目前答过的题都对了——再测一轮，或换个主题试试' : '还没有测出薄弱概念——去自测一轮，这里就有数据了' }}
+          </p>
 
           <!-- 下一步：把「哪块弱」变成「练哪个」，点击直接带着 focus 进自测 -->
           <div v-if="reviewPlan" class="m-plan">
@@ -531,36 +594,69 @@ function openConcept(name) {
 }
 
 .cards {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 16px;
-  padding: 20px 20px 0;
+  padding: 20px 24px 0;
 }
 .card {
-  flex: 1;
-  padding: 16px 20px;
-  text-align: center;
+  padding: 16px 18px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  transition: transform .16s ease, box-shadow .16s ease;
 }
-.card .num { font-size: 32px; font-weight: 700; color: var(--color-primary-dark); }
-.card .name { margin-top: 4px; font-size: 13px; color: var(--color-text-muted); }
-.card.isolated { background: #fdf6ec; border-color: #f0b27a; }
-.card.isolated .num { color: #ca7728; }
-.card .hint { margin-top: 6px; font-size: 11px; color: #b58850; }
+.card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
+.card.stat { display: flex; align-items: flex-start; gap: 13px; }
+.stat-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  color: var(--color-primary);
+  background: var(--color-primary-soft);
+  border-radius: 11px;
+}
+.stat-icon svg { width: 21px; height: 21px; }
+.stat-body { min-width: 0; }
+.card .name { font-size: 12.5px; color: var(--color-text-muted); }
+.card .num {
+  margin-top: 2px;
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--color-primary-dark);
+  font-variant-numeric: tabular-nums;
+}
+.card .hint {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-faint);
+}
+.card.healthy .stat-icon { color: #2f8f62; background: #e8f5ee; }
+.card.healthy .num { color: #2f8f62; }
+.card.healthy .hint { color: #4c8a68; }
+/* 有孤立节点时切到警示色——数字是 0 的时候不该一脸告警 */
+.card:not(.healthy).stat:nth-child(3) .stat-icon { color: #c47a2c; background: #fdf3e6; }
+.card:not(.healthy).stat:nth-child(3) .num { color: #c47a2c; }
+.card:not(.healthy).stat:nth-child(3) .hint { color: #a8845a; }
 
 .charts {
   display: flex;
   flex-wrap: wrap;
   gap: 16px;
-  padding: 16px 20px 20px;
+  padding: 16px 24px 20px;
 }
 .chart-box {
   width: calc(50% - 8px);
   padding: 12px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
 }
 .chart-box.wide { width: 100%; }
 .chart { width: 100%; height: 320px; }

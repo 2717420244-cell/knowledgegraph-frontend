@@ -178,6 +178,8 @@ export function renderMarkdown(source) {
  */
 export function plainExcerpt(source, length = 90) {
   const text = String(source == null ? '' : source)
+    // 正文首行通常就是与标题重复的一级标题，摘要里再念一遍没有信息量
+    .replace(/^\s*#{1,6}\s+.*\n+/, '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')

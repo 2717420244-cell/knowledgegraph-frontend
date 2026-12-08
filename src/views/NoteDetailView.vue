@@ -26,7 +26,24 @@ const errorMsg = ref('')
 const parsing = ref(false)
 
 const noteId = computed(() => Number(route.params.id))
-const bodyHtml = computed(() => renderMarkdown(note.value?.content || ''))
+const bodyHtml = computed(() =>
+  renderMarkdown(stripLeadingTitle(note.value?.content || '', note.value?.title || ''))
+)
+
+/**
+ * 笔记正文通常以 `# 同一个标题` 开头，页面上已经有 h1 了，
+ * 直接渲染会出现「标题重复两遍」。只在首行标题与笔记标题一致时剥掉。
+ */
+function stripLeadingTitle(content, title) {
+  const m = content.match(/^\s*#{1,2}\s+(.+?)\s*\n+/)
+  if (!m) return content
+  const heading = m[1].trim()
+  const pageTitle = title.trim()
+  if (pageTitle && (heading === pageTitle || heading.startsWith(pageTitle))) {
+    return content.slice(m[0].length)
+  }
+  return content
+}
 const charCount = computed(() => (note.value?.content || '').length)
 const fileTypeText = computed(() => {
   const type = note.value?.fileType
@@ -154,9 +171,11 @@ function formatTime(value) {
 
 <style scoped>
 .detail-page {
-  padding: 20px 28px 40px;
-  max-width: 900px;
-  margin: 0 auto;
+  width: 100%;
+  min-height: 100%;
+  padding: 0 0 56px;
+  background: var(--color-bg);
+  overflow-y: auto;
 }
 
 .page-bar {
@@ -164,7 +183,7 @@ function formatTime(value) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 
 .bar-actions {
@@ -173,15 +192,19 @@ function formatTime(value) {
 }
 
 .paper {
-  background: #fff;
+  width: min(920px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 30px 38px 38px;
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: 10px;
-  padding: 28px 34px 34px;
+  border-radius: 14px;
+  box-shadow: var(--shadow-sm);
 }
 
 .paper-title {
   margin: 0 0 12px;
-  font-size: 24px;
+  font-size: 26px;
+  font-weight: 650;
   line-height: 1.4;
   color: var(--color-text);
 }
@@ -216,6 +239,12 @@ function formatTime(value) {
 }
 
 .inline { margin-left: 8px; }
+
+.tip {
+  width: min(920px, calc(100% - 48px));
+  margin: 16px auto;
+  box-sizing: border-box;
+}
 
 /* ---- Markdown 渲染样式（渲染器只产出这些标签） ---- */
 .markdown {

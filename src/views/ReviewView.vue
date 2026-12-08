@@ -285,15 +285,19 @@ onMounted(async () => {
     </template>
 
     <template v-else-if="current">
-      <div class="meta-line">
-        <span class="progress">第 {{ index + 1 }} / {{ questions.length }} 题</span>
-        <span class="badge">{{ TYPE_LABEL[current.type] || current.type }}</span>
-        <span class="badge" :class="'diff-' + String(current.difficulty).toLowerCase()">
-          {{ DIFFICULTY_LABEL[current.difficulty] || current.difficulty }}
-        </span>
-      </div>
-      <div class="bar">
-        <div class="bar-inner" :style="{ width: ((index + 1) / questions.length) * 100 + '%' }"></div>
+      <div class="quiz-head">
+        <div class="meta-line">
+          <span class="progress">第 {{ index + 1 }} / {{ questions.length }} 题</span>
+          <span class="badge">{{ TYPE_LABEL[current.type] || current.type }}</span>
+          <span class="badge" :class="'diff-' + String(current.difficulty).toLowerCase()">
+            {{ DIFFICULTY_LABEL[current.difficulty] || current.difficulty }}
+          </span>
+          <span class="spacer"></span>
+          <span class="key-hint">按 1—4 键选择</span>
+        </div>
+        <div class="bar">
+          <div class="bar-inner" :style="{ width: ((index + 1) / questions.length) * 100 + '%' }"></div>
+        </div>
       </div>
 
       <section class="panel">
@@ -312,6 +316,10 @@ onMounted(async () => {
             <span class="opt-text">{{ opt.text }}</span>
           </button>
         </div>
+
+        <p v-if="!answered" class="quiz-foot">
+          选完立刻判分；一轮 10 道，答完会给出掌握度地图和下一轮该练什么。
+        </p>
 
         <div v-if="answered" class="feedback" :class="feedback.correct ? 'ok' : 'bad'">
           <p class="verdict">{{ verdict }}</p>
@@ -333,17 +341,21 @@ onMounted(async () => {
 
 <style scoped>
 .review-page {
-  max-width: 760px;
-  margin: 0 auto;
-  padding: 0 0 48px;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: 0 0 56px;
+  background: var(--color-bg);
 }
 
 .panel {
+  width: min(880px, calc(100% - 48px));
+  margin: 0 auto 16px;
+  padding: 24px 26px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
-  padding: 22px 24px;
-  margin-bottom: 16px;
+  box-shadow: var(--shadow-sm);
 }
 
 .panel.center {
@@ -388,16 +400,28 @@ onMounted(async () => {
   margin: 8px 0;
 }
 
+.quiz-head {
+  width: min(880px, calc(100% - 48px));
+  margin: 20px auto 12px;
+}
+
 .meta-line {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .progress {
-  font-size: 13px;
-  color: var(--color-text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.key-hint {
+  font-size: 12px;
+  color: var(--color-text-faint);
 }
 
 .badge {
@@ -424,11 +448,10 @@ onMounted(async () => {
 }
 
 .bar {
-  height: 3px;
+  height: 5px;
   border-radius: 999px;
   background: var(--color-border);
   overflow: hidden;
-  margin-bottom: 20px;
 }
 
 .bar-inner {
@@ -454,22 +477,33 @@ onMounted(async () => {
 .option {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
   text-align: left;
-  padding: 12px 14px;
+  padding: 13px 15px;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
   background: var(--color-surface);
-  font-size: 14px;
+  font-size: 14.5px;
   color: var(--color-text);
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: border-color .15s ease, background .15s ease, transform .05s ease, box-shadow .15s ease;
 }
 
 .option:hover:not(:disabled) {
   border-color: var(--color-primary);
-  background: rgba(78, 121, 167, 0.04);
+  background: var(--color-primary-faint, #eef3fa);
+  box-shadow: 0 6px 16px -10px rgba(50, 104, 168, .55);
+}
+
+.option:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.option:focus-visible {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(50, 104, 168, .16);
 }
 
 .option:disabled {
@@ -477,14 +511,17 @@ onMounted(async () => {
 }
 
 .opt-no {
-  flex: 0 0 20px;
-  height: 20px;
-  line-height: 20px;
+  flex: 0 0 26px;
+  height: 26px;
+  line-height: 24px;
   text-align: center;
+  border: 1px solid var(--color-border-strong);
   border-radius: 50%;
-  background: var(--color-bg);
+  background: var(--color-surface);
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .option.is-correct {
@@ -509,6 +546,12 @@ onMounted(async () => {
 
 .option.is-dim {
   opacity: 0.55;
+}
+
+.quiz-foot {
+  margin: 16px 0 0;
+  font-size: 12px;
+  color: var(--color-text-faint);
 }
 
 .feedback {

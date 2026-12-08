@@ -124,6 +124,8 @@ watch(conceptName, load)
     <div class="page-bar">
       <button class="btn ghost" @click="router.push('/graph')">← 回到图谱</button>
       <button class="btn ghost" @click="router.push('/notes')">笔记列表</button>
+      <span class="spacer"></span>
+      <span class="crumb">概念 / {{ detail?.name || conceptName }}</span>
     </div>
 
     <p v-if="loading" class="tip">加载中…</p>
@@ -138,136 +140,168 @@ watch(conceptName, load)
     </div>
 
     <template v-else-if="detail">
-      <header class="concept-head">
-        <span class="label-dot" :style="{ background: colorOf(detail.label) }"></span>
-        <h1>{{ detail.name }}</h1>
-        <span class="label-badge">{{ detail.label }}</span>
+      <header class="concept-hero">
+        <div class="hero-title">
+          <span class="label-dot" :style="{ background: colorOf(detail.label) }"></span>
+          <h1>{{ detail.name }}</h1>
+          <span class="label-badge">{{ detail.label }}</span>
+          <span class="spacer"></span>
+          <span class="hero-meta">{{ neighborCount }} 条关系 · {{ detail.sourceNotes.length }} 篇笔记</span>
+        </div>
+        <p class="concept-desc">{{ detail.description || '（图谱里没有给这个概念写描述）' }}</p>
+
+        <p v-if="isLeaf" class="leaf-hint">
+          这个概念只连了 {{ neighborCount }} 条关系 —— 在稀疏图里属于正常，但如果你觉得它本该更靠中心，
+          多半是笔记里没有把它说清楚。
+        </p>
       </header>
 
-      <p class="concept-desc">{{ detail.description || '（图谱里没有给这个概念写描述）' }}</p>
-
-      <p v-if="isLeaf" class="leaf-hint">
-        这个概念只连了 {{ neighborCount }} 条关系 —— 在稀疏图里属于正常，但如果你觉得它本该更靠中心，
-        多半是笔记里没有把它说清楚。
-      </p>
-
-      <section class="panel">
-        <h2>它连向谁 <span class="count">{{ outgoing.length }}</span></h2>
-        <ul class="link-list">
-          <li v-for="(nb, i) in outgoing" :key="'o' + i">
-            <button class="rel-chip" @click="openConcept(nb.otherName)">{{ nb.otherName }}</button>
-            <span class="rel-line">—{{ nb.relation }}→</span>
-          </li>
-          <li v-if="!outgoing.length" class="empty-row">没有出边</li>
-        </ul>
-      </section>
-
-      <section class="panel">
-        <h2>谁连向它 <span class="count">{{ incoming.length }}</span></h2>
-        <ul class="link-list">
-          <li v-for="(nb, i) in incoming" :key="'i' + i">
-            <button class="rel-chip" @click="openConcept(nb.otherName)">{{ nb.otherName }}</button>
-            <span class="rel-line">←{{ nb.relation }}—</span>
-          </li>
-          <li v-if="!incoming.length" class="empty-row">没有入边</li>
-        </ul>
-      </section>
-
-      <section class="panel">
-        <h2>
-          学它之前，先学这些 <span class="count">{{ path?.prerequisiteCount ?? 0 }}</span>
-          <span class="path-sub">沿 DEPENDS_ON 依赖边倒推，不调用大模型</span>
-          <span v-if="pathProgress" class="path-progress">
-            已掌握 {{ pathProgress.mastered }} · 已测 {{ pathProgress.tested }} · 共 {{ pathProgress.total }}
-          </span>
-        </h2>
-
-        <p v-if="pathLoading" class="tip">正在倒推依赖链…</p>
-        <p v-else-if="pathError" class="tip">{{ pathError }}</p>
-
-        <template v-else-if="path">
-          <p v-if="!path.steps.length" class="empty-row">
-            图谱里没有指向它的依赖边 —— 它可以直接学，不需要前置知识。
-          </p>
-          <ol v-else class="level-list">
-            <li v-for="(steps, lv) in pathLevels" :key="lv" class="level-row">
-              <span class="level-badge" :class="'lv-' + Math.min(lv, 4)">第 {{ lv + 1 }} 步</span>
-              <span class="level-chips">
-                <button
-                  v-for="s in steps"
-                  :key="s.name"
-                  class="rel-chip"
-                  :class="'st-' + ((s.mastery && s.mastery.level) || 'UNTESTED').toLowerCase()"
-                  :title="masteryTitle(s)"
-                  @click="openConcept(s.name)"
-                >
-                  {{ s.name }}
-                  <i v-if="s.mastery && s.mastery.level !== 'UNTESTED'" class="st-dot">
-                    {{ masteryLabel(s.mastery) }}
-                  </i>
-                </button>
-              </span>
+      <div class="concept-grid">
+        <section class="panel">
+          <h2 class="panel-title">
+            它连向谁 <span class="count">{{ outgoing.length }}</span>
+            <span class="panel-sub">出边：它依赖 / 属于 / 使用别人</span>
+          </h2>
+          <ul class="link-list">
+            <li v-for="(nb, i) in outgoing" :key="'o' + i" class="rel-row">
+              <span class="rel-pill" :class="'rel-' + nb.relation">{{ nb.relation }}</span>
+              <button class="rel-chip" @click="openConcept(nb.otherName)">{{ nb.otherName }}</button>
+              <span class="rel-arrow">→</span>
             </li>
-            <li class="level-row level-row-target">
-              <span class="level-badge lv-target">目标</span>
-              <span class="level-chips">
-                <span
-                  class="rel-chip target-chip"
-                  :class="'st-' + ((path.targetMastery && path.targetMastery.level) || 'UNTESTED').toLowerCase()"
-                  :title="masteryTitle({ mastery: path.targetMastery, dependsOn: [] })"
-                >
-                  {{ conceptName }}
-                  <i v-if="path.targetMastery && path.targetMastery.level !== 'UNTESTED'" class="st-dot">
-                    {{ masteryLabel(path.targetMastery) }}
-                  </i>
+            <li v-if="!outgoing.length" class="empty-row">没有出边</li>
+          </ul>
+        </section>
+
+        <section class="panel">
+          <h2 class="panel-title">
+            谁连向它 <span class="count">{{ incoming.length }}</span>
+            <span class="panel-sub">入边：别人依赖 / 属于 / 使用它</span>
+          </h2>
+          <ul class="link-list">
+            <li v-for="(nb, i) in incoming" :key="'i' + i" class="rel-row">
+              <span class="rel-pill" :class="'rel-' + nb.relation">{{ nb.relation }}</span>
+              <button class="rel-chip" @click="openConcept(nb.otherName)">{{ nb.otherName }}</button>
+              <span class="rel-arrow">←</span>
+            </li>
+            <li v-if="!incoming.length" class="empty-row">没有入边</li>
+          </ul>
+        </section>
+
+        <section class="panel panel-wide">
+          <h2 class="panel-title">
+            学它之前，先学这些 <span class="count">{{ path?.prerequisiteCount ?? 0 }}</span>
+            <span class="panel-sub">沿 DEPENDS_ON 依赖边倒推，不调用大模型</span>
+            <span v-if="pathProgress" class="path-progress">
+              已掌握 {{ pathProgress.mastered }} · 已测 {{ pathProgress.tested }} · 共 {{ pathProgress.total }}
+            </span>
+          </h2>
+
+          <p v-if="pathLoading" class="tip">正在倒推依赖链…</p>
+          <p v-else-if="pathError" class="tip">{{ pathError }}</p>
+
+          <template v-else-if="path">
+            <p v-if="!path.steps.length" class="empty-row">
+              图谱里没有指向它的依赖边 —— 它可以直接学，不需要前置知识。
+            </p>
+            <ol v-else class="level-list">
+              <li v-for="(steps, lv) in pathLevels" :key="lv" class="level-row">
+                <span class="level-badge" :class="'lv-' + Math.min(lv, 4)">第 {{ lv + 1 }} 步</span>
+                <span class="level-chips">
+                  <button
+                    v-for="s in steps"
+                    :key="s.name"
+                    class="rel-chip"
+                    :class="'st-' + ((s.mastery && s.mastery.level) || 'UNTESTED').toLowerCase()"
+                    :title="masteryTitle(s)"
+                    @click="openConcept(s.name)"
+                  >
+                    {{ s.name }}
+                    <i v-if="s.mastery && s.mastery.level !== 'UNTESTED'" class="st-dot">
+                      {{ masteryLabel(s.mastery) }}
+                    </i>
+                  </button>
                 </span>
-              </span>
+              </li>
+              <li class="level-row level-row-target">
+                <span class="level-badge lv-target">目标</span>
+                <span class="level-chips">
+                  <span
+                    class="rel-chip target-chip"
+                    :class="'st-' + ((path.targetMastery && path.targetMastery.level) || 'UNTESTED').toLowerCase()"
+                    :title="masteryTitle({ mastery: path.targetMastery, dependsOn: [] })"
+                  >
+                    {{ conceptName }}
+                    <i v-if="path.targetMastery && path.targetMastery.level !== 'UNTESTED'" class="st-dot">
+                      {{ masteryLabel(path.targetMastery) }}
+                    </i>
+                  </span>
+                </span>
+              </li>
+            </ol>
+
+            <p v-if="path.cycles.length" class="cycle-hint">
+              注意：{{ path.cycles.map(c => c.members.join(' ↔ ')).join('；') }}
+              互相依赖成环（多半是抽取时方向标反了），它们排在同一层，先后无所谓。
+            </p>
+          </template>
+        </section>
+
+        <section class="panel panel-wide">
+          <h2 class="panel-title">
+            出自哪几篇笔记 <span class="count">{{ detail.sourceNotes.length }}</span>
+            <span class="panel-sub">这条关系是从这些话里抽出来的</span>
+          </h2>
+          <ul class="note-list">
+            <li v-for="sn in detail.sourceNotes" :key="sn.noteId">
+              <button class="note-link" @click="openNote(sn.noteId)">
+                <span class="note-title-text">《{{ sn.title }}》</span>
+                <span class="note-go">查看 →</span>
+              </button>
             </li>
-          </ol>
-
-          <p v-if="path.cycles.length" class="cycle-hint">
-            注意：{{ path.cycles.map(c => c.members.join(' ↔ ')).join('；') }}
-            互相依赖成环（多半是抽取时方向标反了），它们排在同一层，先后无所谓。
-          </p>
-        </template>
-      </section>
-
-      <section class="panel">
-        <h2>出自哪几篇笔记 <span class="count">{{ detail.sourceNotes.length }}</span></h2>
-        <ul class="note-list">
-          <li v-for="sn in detail.sourceNotes" :key="sn.noteId">
-            <button class="note-link" @click="openNote(sn.noteId)">《{{ sn.title }}》</button>
-          </li>
-          <li v-if="!detail.sourceNotes.length" class="empty-row">没有溯源笔记</li>
-        </ul>
-      </section>
+            <li v-if="!detail.sourceNotes.length" class="empty-row">没有溯源笔记</li>
+          </ul>
+        </section>
+      </div>
     </template>
   </div>
 </template>
 
 <style scoped>
 .concept-page {
-  max-width: 760px;
-  margin: 0 auto;
-  padding: 20px 28px 48px;
+  width: 100%;
+  min-height: 100%;
+  padding: 0 0 56px;
+  background: var(--color-bg);
+  overflow-y: auto;
 }
 
-.page-bar {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 18px;
+.page-bar .crumb {
+  font-size: 12.5px;
+  color: var(--color-text-faint);
 }
 
-.concept-head {
+/* ---------- 头部 ---------- */
+.concept-hero {
+  width: min(1000px, calc(100% - 48px));
+  margin: 20px auto 16px;
+  padding: 22px 26px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-top: 3px solid var(--color-primary);
+  border-radius: 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.hero-title {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
 
-.concept-head h1 {
+.hero-title h1 {
   margin: 0;
-  font-size: 26px;
+  font-size: 27px;
   line-height: 1.3;
   word-break: break-word;
 }
@@ -280,231 +314,300 @@ watch(conceptName, load)
 }
 
 .label-badge {
-  padding: 2px 8px;
-  border-radius: 10px;
-  background: #eef2f8;
-  color: #4e5b6e;
+  padding: 2px 10px;
+  border-radius: 999px;
   font-size: 12px;
+  color: var(--color-primary-dark);
+  background: var(--color-primary-soft);
+  border: 1px solid #dbe6f3;
+}
+
+.hero-meta {
+  font-size: 12.5px;
+  color: var(--color-text-faint);
+  font-variant-numeric: tabular-nums;
 }
 
 .concept-desc {
-  margin: 12px 0 18px;
-  font-size: 15px;
+  margin: 12px 0 0;
+  font-size: 14px;
   line-height: 1.8;
-  color: #3a4150;
+  color: var(--color-text-secondary);
 }
 
 .leaf-hint {
-  margin: 0 0 18px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #fff8e6;
-  border: 1px solid #f3e0b0;
-  font-size: 12px;
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  font-size: 12.5px;
   line-height: 1.7;
-  color: #8a5a00;
+  color: #8a6d1a;
+  background: #fdf6e3;
+  border: 1px solid #f0e2b6;
+  border-radius: 8px;
+}
+
+/* ---------- 两列面板 ---------- */
+.concept-grid {
+  width: min(1000px, calc(100% - 48px));
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
 
 .panel {
-  margin-bottom: 22px;
-  padding: 16px 18px;
-  background: #fff;
+  min-width: 0;
+  padding: 18px 20px;
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: 10px;
+  border-radius: 16px;
+  box-shadow: var(--shadow-sm);
 }
 
-.panel h2 {
-  margin: 0 0 12px;
-  font-size: 14px;
-  color: var(--color-text);
-}
+.panel-wide { grid-column: 1 / -1; }
 
-.panel h2 .count {
-  margin-left: 6px;
-  font-weight: 400;
-  color: var(--color-text-faint);
-}
-
-.link-list,
-.note-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.link-list li {
+.panel-title {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
-  padding: 5px 0;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 650;
 }
 
-.rel-chip {
-  border: 1px solid #dfe6f0;
-  background: #f7f9fc;
-  border-radius: 12px;
-  padding: 2px 10px;
-  font-size: 13px;
-  color: #2f4a6d;
-  cursor: pointer;
-}
-
-.rel-chip:hover {
-  border-color: var(--color-primary);
+.count {
+  padding: 0 7px;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--color-primary-dark);
+  background: var(--color-primary-soft);
+  border-radius: 999px;
 }
 
-.rel-line {
-  font-size: 12px;
-  color: var(--color-text-faint);
-}
-
-.note-list li {
-  padding: 5px 0;
-}
-
-.note-link {
-  border: none;
-  background: none;
-  padding: 0;
-  font-size: 14px;
-  color: var(--color-primary-dark);
-  cursor: pointer;
-}
-
-.note-link:hover {
-  text-decoration: underline;
-}
-
-/* ===== 学习路径 ===== */
-.path-sub {
-  margin-left: 8px;
+.panel-sub {
+  font-size: 11.5px;
   font-weight: 400;
-  font-size: 12px;
   color: var(--color-text-faint);
 }
 
 .path-progress {
-  margin-left: 8px;
+  margin-left: auto;
+  font-size: 11.5px;
   font-weight: 400;
-  font-size: 12px;
-  color: var(--color-primary);
-  background: #eef3fa;
+  color: var(--color-text-muted);
+}
+
+/* ---------- 关系行 ---------- */
+.link-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rel-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  transition: background .13s ease;
+}
+
+.rel-row:hover { background: var(--color-surface-2); }
+
+.rel-pill {
+  flex: none;
+  min-width: 92px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  text-align: center;
+  color: var(--color-text-muted);
+  background: #eef1f5;
+  border-radius: 5px;
+}
+
+.rel-pill.rel-DEPENDS_ON { color: #1f5e8f; background: #e6f0fb; }
+.rel-pill.rel-IS_A { color: #6a4b9a; background: #efeafb; }
+.rel-pill.rel-USED_IN { color: #1f6b5f; background: #e4f4f0; }
+.rel-pill.rel-CREATED_BY { color: #8a5a00; background: #fdf3d7; }
+.rel-pill.rel-RELATED_TO { color: #5b6673; background: #eef1f5; }
+
+.rel-chip {
+  min-width: 0;
+  padding: 3px 10px;
+  overflow: hidden;
+  font-family: inherit;
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
   border-radius: 999px;
-  padding: 1px 8px;
+  cursor: pointer;
+  transition: border-color .14s ease, background .14s ease, color .14s ease;
 }
 
-/* 掌握度着色：只在「测过」的概念上有底色，未测保持中性 */
-.rel-chip.st-mastered { background: #e9f6ef; border-color: #b7dfc6; color: #2f6a4a; }
-.rel-chip.st-shaky   { background: #fdf6e4; border-color: #ecd79a; color: #7a5c1e; }
-.rel-chip.st-weak    { background: #fdeeea; border-color: #f0c2b4; color: #8a3b28; }
-.rel-chip.st-probing { background: #eef3fa; border-color: #c9d9ec; color: #2f4a6d; }
-
-.st-dot {
-  margin-left: 5px;
-  font-style: normal;
-  font-size: 11px;
-  opacity: 0.75;
+.rel-chip:hover {
+  color: var(--color-primary-dark);
+  background: var(--color-primary-faint, #eef3fa);
+  border-color: var(--color-primary);
 }
 
+.rel-arrow {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+
+.empty-row {
+  margin: 4px 0;
+  font-size: 12.5px;
+  color: var(--color-text-faint);
+}
+
+/* ---------- 学习路径 ---------- */
 .level-list {
   list-style: none;
   margin: 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .level-row {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 7px 0;
-  border-bottom: 1px dashed #edf1f7;
-}
-
-.level-row:last-child {
-  border-bottom: none;
 }
 
 .level-badge {
   flex: none;
-  width: 56px;
-  margin-top: 2px;
-  padding: 2px 0;
-  border-radius: 10px;
+  width: 62px;
+  padding: 3px 0;
+  font-size: 11.5px;
+  font-weight: 600;
   text-align: center;
-  font-size: 12px;
-  background: #eef2f8;
-  color: #4e5b6e;
+  color: #5b6673;
+  background: #eef1f5;
+  border-radius: 6px;
 }
 
-/* 层级越深颜色越暖：提示「越往后越依赖前面」 */
-.level-badge.lv-0 { background: #e6f2ea; color: #2f7a4d; }
-.level-badge.lv-1 { background: #e8eff8; color: #3a6298; }
-.level-badge.lv-2 { background: #fdf3e2; color: #9a6b12; }
-.level-badge.lv-3 { background: #fbe9e2; color: #a04f2c; }
-.level-badge.lv-4 { background: #f0e9f7; color: #6d4a8f; }
-.level-badge.lv-target { background: var(--color-primary); color: #fff; }
+.level-badge.lv-0 { color: #1f5e8f; background: #e6f0fb; }
+.level-badge.lv-1 { color: #20695c; background: #e4f4f0; }
+.level-badge.lv-target { color: #fff; background: var(--color-primary); }
 
 .level-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
-.target-chip {
-  cursor: default;
-  border-color: var(--color-primary);
-  color: var(--color-primary-dark);
-  background: #eef4fa;
+/* 掌握度着色：没测过是中性，测过之后按档位变暖 */
+.rel-chip.st-weak { border-color: #e9c3b8; background: #fdf1ed; }
+.rel-chip.st-shaky { border-color: #efdca8; background: #fdf8e9; }
+.rel-chip.st-mastered { border-color: #b6ddc5; background: #effaf3; }
+.rel-chip.st-probing { border-color: #d3dde8; background: #f4f7fb; }
+.rel-chip.target-chip { font-weight: 600; }
+
+.st-dot {
+  margin-left: 5px;
+  font-size: 10px;
+  font-style: normal;
+  color: var(--color-text-muted);
 }
 
 .cycle-hint {
   margin: 12px 0 0;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #fff8e6;
-  border: 1px solid #f3e0b0;
+  padding: 9px 12px;
   font-size: 12px;
   line-height: 1.7;
-  color: #8a5a00;
+  color: #8a6d1a;
+  background: #fdf6e3;
+  border: 1px solid #f0e2b6;
+  border-radius: 8px;
 }
 
-.empty-row {
-  padding: 6px 0;
-  font-size: 15px;
-  color: var(--color-text-faint);
+/* ---------- 来源笔记 ---------- */
+.note-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 8px;
 }
 
-.empty-card {
-  padding: 28px;
-  background: #fff;
+.note-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  font-family: inherit;
+  text-align: left;
+  color: var(--color-text);
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: 10px;
+  cursor: pointer;
+  transition: border-color .14s ease, background .14s ease;
 }
 
-.empty-title {
-  margin: 0 0 8px;
-  font-size: 18px;
+.note-link:hover {
+  border-color: var(--color-primary);
+  background: var(--color-primary-faint, #eef3fa);
 }
+
+.note-title-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-go {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--color-primary);
+}
+
+/* ---------- 空态 ---------- */
+.empty-card {
+  width: min(720px, calc(100% - 48px));
+  margin: 40px auto;
+  padding: 32px 28px;
+  text-align: center;
+  background: var(--color-surface);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: 16px;
+}
+
+.empty-title { margin: 0 0 8px; font-size: 17px; font-weight: 650; }
 
 .empty-desc {
   margin: 0 0 10px;
-  color: #8a5a00;
   font-size: 13px;
+  line-height: 1.7;
+  color: var(--color-text-muted);
 }
 
-.empty-hint {
-  margin: 0;
-  font-size: 13px;
-  color: var(--color-text-faint);
-  line-height: 1.8;
-}
+.empty-hint { margin: 0; font-size: 12.5px; line-height: 1.8; color: var(--color-text-faint); }
+.empty-hint a { color: var(--color-primary); }
 
-.empty-hint a {
-  color: var(--color-primary-dark);
-}
-
-@media (max-width: 720px) {
-  .concept-page { padding: 12px; }
+@media (max-width: 900px) {
+  .concept-grid { grid-template-columns: 1fr; }
+  .hero-title { align-items: flex-start; }
+  .hero-meta { width: 100%; }
 }
 </style>

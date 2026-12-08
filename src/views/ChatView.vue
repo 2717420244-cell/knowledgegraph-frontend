@@ -14,6 +14,7 @@ import ModalShell from '@/components/ModalShell.vue'
 import { useUiStore } from '@/stores/ui'
 import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
 import { conversationToMarkdown } from '@/utils/export-format'
+import { renderMarkdown } from '@/utils/markdown'
 
 const ui = useUiStore()
 
@@ -517,7 +518,13 @@ onMounted(async () => {
         <p v-if="loadingMessages" class="empty">正在加载对话...</p>
 
         <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
-          <div class="bubble">{{ m.content }}<span v-if="m.streaming" class="cursor">▍</span></div>
+          <!-- 助手回答按 Markdown 渲染（渲染器先转义再还原行内标记，安全）；
+               用户提问保持纯文本，避免把用户输入里的星号当成强调符 -->
+          <div v-if="m.role === 'ai'" class="bubble bubble-md">
+            <div class="md" v-html="renderMarkdown(m.content || '')"></div>
+            <span v-if="m.streaming" class="cursor">▍</span>
+          </div>
+          <div v-else class="bubble">{{ m.content }}</div>
 
           <div v-if="m.loading" class="typing">
             <span></span><span></span><span></span> 正在检索图谱并生成答案...
@@ -663,52 +670,74 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  width: 264px;
-  background: var(--color-surface);
+  width: 272px;
+  background: var(--color-surface-2);
   border-right: 1px solid var(--color-border);
 }
 
-.sidebar-head { padding: 12px; border-bottom: 1px solid var(--color-border); }
-.new-chat { width: 100%; justify-content: center; }
+.sidebar-head { padding: 14px 14px 10px; }
+.new-chat {
+  width: 100%;
+  height: 36px;
+  justify-content: center;
+  font-weight: 550;
+  border-radius: 9px;
+}
 
 .conv-list {
   flex: 1;
   overflow-y: auto;
-  padding: 8px;
+  padding: 4px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 .conv-empty {
-  margin: 24px 8px;
+  margin: 32px 8px;
   color: var(--color-text-faint);
   font-size: 12px;
-  line-height: 1.8;
+  line-height: 1.9;
   text-align: center;
 }
 
 .conv-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 4px 2px 0;
-  border-radius: var(--radius-sm);
+  padding: 1px;
+  border-radius: 10px;
+  transition: background .14s ease;
 }
-.conv-item:hover { background: #f4f6f8; }
-.conv-item.active { background: #eaf0f6; }
+.conv-item:hover { background: rgba(50, 104, 168, .06); }
+.conv-item.active {
+  background: var(--color-surface);
+  box-shadow: var(--shadow-sm);
+}
+/* 选中项左侧一道短竖条：列表很长时也能一眼找到当前会话 */
+.conv-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 11px;
+  bottom: 11px;
+  width: 3px;
+  background: var(--color-primary);
+  border-radius: 0 3px 3px 0;
+}
 
 .conv-main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
+  gap: 3px;
+  padding: 9px 11px 9px 13px;
   font-family: inherit;
   text-align: left;
   background: none;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 10px;
   cursor: pointer;
 }
 .conv-title {
@@ -747,7 +776,7 @@ onMounted(async () => {
   outline: none;
 }
 
-.sidebar-foot { padding: 10px 12px; border-top: 1px solid var(--color-border); }
+.sidebar-foot { padding: 10px 14px 12px; border-top: 1px solid var(--color-border); }
 .link-btn {
   padding: 0;
   font-family: inherit;
@@ -808,20 +837,97 @@ onMounted(async () => {
 }
 .suggestion:hover { background: #eef3f8; border-color: var(--color-primary); }
 
-.msg { display: flex; flex-direction: column; max-width: 76%; }
+.msg { display: flex; flex-direction: column; max-width: 78%; }
 .msg.user { align-self: flex-end; align-items: flex-end; }
-.msg.ai { align-self: flex-start; align-items: flex-start; }
+.msg.ai { align-self: flex-start; align-items: flex-start; position: relative; padding-left: 42px; }
+/* 助手侧的小头像：让「谁在说话」不用靠左右对齐去猜 */
+.msg.ai::before {
+  content: '星';
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  background: linear-gradient(135deg, #3268a8, #2b6a74);
+  border-radius: 50%;
+  box-shadow: 0 4px 10px -4px rgba(50, 104, 168, .7);
+}
 
 .bubble {
   padding: 12px 16px;
   font-size: 14px;
   line-height: 1.7;
-  border-radius: 10px;
-  white-space: pre-wrap;      /* 关键：保留 answer 里的 \n 换行 */
+  border-radius: 14px;
+  white-space: pre-wrap;      /* 用户提问保留 \n 换行 */
   word-break: break-word;
 }
-.msg.user .bubble { color: #fff; background: var(--color-primary); }
-.msg.ai .bubble { background: #fff; border: 1px solid var(--color-border); }
+.msg.user .bubble {
+  color: #fff;
+  background: var(--color-primary);
+  border-bottom-right-radius: 4px;
+  box-shadow: 0 8px 20px -10px rgba(50, 104, 168, .8);
+}
+.msg.ai .bubble {
+  background: #fff;
+  border: 1px solid var(--color-border);
+  border-bottom-left-radius: 4px;
+  box-shadow: var(--shadow-sm);
+}
+.bubble-md { padding: 15px 18px; white-space: normal; }
+
+/* Markdown 正文排版：v-html 注入的内容不在 scoped 作用域里，必须用 :deep */
+.md :deep(p) { margin: 0 0 9px; }
+.md :deep(p:last-child) { margin-bottom: 0; }
+.md :deep(h1),
+.md :deep(h2),
+.md :deep(h3),
+.md :deep(h4) {
+  margin: 14px 0 7px;
+  font-size: 15px;
+  line-height: 1.5;
+  font-weight: 650;
+  color: var(--color-text);
+}
+.md :deep(h1:first-child),
+.md :deep(h2:first-child),
+.md :deep(h3:first-child) { margin-top: 0; }
+.md :deep(ul),
+.md :deep(ol) { margin: 4px 0 10px; padding-left: 20px; }
+.md :deep(li) { margin: 3px 0; }
+.md :deep(li > p) { margin: 0; }
+.md :deep(strong) { font-weight: 650; color: var(--color-text); }
+.md :deep(code) {
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: #1f3b63;
+  background: #f1f5fa;
+  border-radius: 4px;
+}
+.md :deep(pre) {
+  margin: 8px 0 12px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  background: #f6f8fb;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+.md :deep(pre code) { padding: 0; background: none; font-size: 12.5px; }
+.md :deep(blockquote) {
+  margin: 8px 0;
+  padding: 6px 12px;
+  color: var(--color-text-muted);
+  background: #fafbfd;
+  border-left: 3px solid #d7e2ee;
+  border-radius: 0 6px 6px 0;
+}
+.md :deep(a) { color: var(--color-primary); text-decoration: underline; }
+.md :deep(hr) { margin: 12px 0; border: 0; border-top: 1px solid var(--color-border); }
 
 .typing { font-size: 12px; color: var(--color-text-muted); margin-top: 6px; }
 /* 流式输出时的光标：有它才看得出"还在写"，否则文字一段段冒出来像卡顿 */
@@ -854,12 +960,13 @@ onMounted(async () => {
 
 .evidence {
   width: 100%;
-  margin-top: 8px;
-  padding: 10px 14px;
+  margin-top: 10px;
+  padding: 12px 16px;
   font-size: 12px;
-  background: #fff;
-  border: 1px solid #eee;
-  border-radius: 8px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
 }
 /* F-12：弱依据降级样式——依据如实展示，但配色从「可信白」换成「存疑黄」 */
 .evidence.evidence-weak {

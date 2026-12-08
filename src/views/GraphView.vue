@@ -299,6 +299,9 @@ async function createAndParse() {
 
 let simulation = null
 let resizeObserver = null
+/** zoom 行为与 svg 选择集：给右下角的「放大/缩小/复位」按钮复用，避免第二次 d3.select */
+let zoomBehavior = null
+let zoomTarget = null
 
 // 被隐藏的标签集合（点击图例切换）
 const hiddenLabels = ref(new Set())
@@ -356,6 +359,17 @@ function isNodeVisible(d) {
   return !hiddenLabels.value.has(d.label)
 }
 
+/**
+ * 是否显示文字标签。
+ * 300 多个节点全部画名字会互相压住，只剩一团灰；只给「有连接量的节点」留名字，
+ * 其余节点悬停时仍会亮起（highlightNeighbors 不受这个阈值限制）。
+ */
+const LABEL_MIN_DEGREE = 4
+
+function isLabelNode(d) {
+  return (d.degree || 0) >= LABEL_MIN_DEGREE
+}
+
 /** 根据隐藏标签更新节点/连线透明度与可交互性 */
 function applyLabelFilter() {
   const svg = d3.select(svgRef.value)
@@ -366,7 +380,7 @@ function applyLabelFilter() {
   nodeSel
       .style('opacity', d => isNodeVisible(d) ? 1 : 0.08)
       .style('pointer-events', d => isNodeVisible(d) ? 'auto' : 'none')
-  labelSel.style('opacity', d => isNodeVisible(d) ? 1 : 0.05)
+  labelSel.style('opacity', d => isNodeVisible(d) && isLabelNode(d) ? 1 : 0)
   linkSel.style('opacity', d => {
     const visible = isNodeVisible(d.source) && isNodeVisible(d.target)
     return visible ? 0.6 : 0.03
@@ -387,7 +401,7 @@ function highlightNeighbors(d) {
   svg.selectAll('circle')
       .style('opacity', n => neighborIds.has(n.id) && isNodeVisible(n) ? 1 : 0.12)
   svg.selectAll('text')
-      .style('opacity', n => neighborIds.has(n.id) && isNodeVisible(n) ? 1 : 0.05)
+      .style('opacity', n => neighborIds.has(n.id) && isNodeVisible(n) ? 1 : 0)
   svg.selectAll('g > line')
       .style('opacity', l => {
         const touched = l.source.id === d.id || l.target.id === d.id
@@ -642,6 +656,8 @@ function drawGraph({ resetView = false } = {}) {
       })
 
   svg.call(zoom)
+  zoomBehavior = zoom
+  zoomTarget = svg
   // 双击节点要用来下钻，必须禁掉 d3 默认的「双击放大」，否则会同时缩放
   svg.on('dblclick.zoom', null)
   // 点空白处取消连线选中（连线自己的 click 会 stopPropagation，不会走到这里）
@@ -709,8 +725,12 @@ function drawGraph({ resetView = false } = {}) {
       .data(nodes)
       .join('text')
       .text(d => d.name)
-      .attr('font-size', 12)
-      .attr('fill', '#333')
+      .attr('font-size', d => (d.degree || 0) >= 10 ? 13 : 12)
+      .attr('fill', '#3a4654')
+      .attr('paint-order', 'stroke')
+      .attr('stroke', '#fbfcfd')
+      .attr('stroke-width', 3)
+      .attr('stroke-linejoin', 'round')
       .attr('dx', d => nodeRadius(d) + 4)
       .attr('dy', 4)
       .style('pointer-events', 'none')
@@ -727,6 +747,18 @@ function drawGraph({ resetView = false } = {}) {
   // 新生成的 DOM 默认全亮，重画后要把图例过滤状态重新套一遍
   applyLabelFilter()
   applyEdgeSelection()
+}
+
+/** 右下角的缩放按钮：以画布中心为锚点缩放，比滚轮好演示 */
+function zoomBy(factor) {
+  if (!zoomTarget || !zoomBehavior) return
+  zoomTarget.transition().duration(180).call(zoomBehavior.scaleBy, factor)
+}
+
+function resetZoom() {
+  if (!zoomTarget || !zoomBehavior) return
+  graphTransform = null
+  zoomTarget.transition().duration(220).call(zoomBehavior.transform, d3.zoomIdentity)
 }
 
 /** 节点半径：度数越大画得越大 */
@@ -787,6 +819,13 @@ function dragBehavior() {
     <div class="canvas-wrap">
       <svg ref="svgRef" class="canvas"></svg>
       <div v-if="loading" class="canvas-loading">加载中...</div>
+
+      <!-- 缩放控制：演示时不用滚轮也能放大到某个节点 -->
+      <div class="zoom-ctl">
+        <button title="放大" @click="zoomBy(1.35)">＋</button>
+        <button title="缩小" @click="zoomBy(1 / 1.35)">－</button>
+        <button class="wide" title="复位视图" @click="resetZoom">复位</button>
+      </div>
 
       <aside v-if="selectedNode" class="drawer">
         <button class="drawer-close" aria-label="关闭详情" @click="selectedNode = null">×</button>
@@ -965,6 +1004,41 @@ function dragBehavior() {
   border-color: var(--color-primary);
   color: var(--color-primary-dark);
   background: #eef4fa;
+}
+
+.zoom-ctl {
+  position: absolute;
+  right: 16px;
+  bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+}
+
+.zoom-ctl button {
+  width: 34px;
+  height: 30px;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--color-text-secondary);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease, border-color .14s ease;
+}
+
+.zoom-ctl button.wide { font-size: 11.5px; }
+
+.zoom-ctl button:hover {
+  color: var(--color-primary-dark);
+  background: var(--color-primary-faint, #eef3fa);
+  border-color: var(--color-primary);
 }
 
 .canvas-wrap {
