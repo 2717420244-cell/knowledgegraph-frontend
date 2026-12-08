@@ -360,14 +360,36 @@ function isNodeVisible(d) {
 }
 
 /**
- * 是否显示文字标签。
- * 300 多个节点全部画名字会互相压住，只剩一团灰；只给「有连接量的节点」留名字，
- * 其余节点悬停时仍会亮起（highlightNeighbors 不受这个阈值限制）。
+ * 是否显示文字标签 —— 跟着缩放层级走。
+ *
+ * 300 多个节点全部画名字会互相压住，只剩一团灰；但固定阈值（原来一律度数 ≥4）在
+ * 放大后又会显得「怎么这么空」。所以按当前缩放比例给三档：
+ *   k < 1.4  → 只留枢纽（度数 ≥4）
+ *   k < 2.4  → 放宽到度数 ≥3
+ *   其余     → 度数 ≥2（放大后空间够，次要概念也该有名字）
+ * 悬停时 highlightNeighbors 会点亮整片邻居，不受这个阈值限制。
  */
-const LABEL_MIN_DEGREE = 4
+let currentZoomK = 1
+
+function labelThreshold() {
+  if (currentZoomK < 1.4) return 4
+  if (currentZoomK < 2.4) return 3
+  return 2
+}
 
 function isLabelNode(d) {
-  return (d.degree || 0) >= LABEL_MIN_DEGREE
+  return (d.degree || 0) >= labelThreshold()
+}
+
+/** 缩放跨过阈值时重刷标签，用 rAF 合并同一帧内的连续滚轮事件 */
+let labelTickPending = false
+function refreshLabelsOnZoom() {
+  if (labelTickPending) return
+  labelTickPending = true
+  requestAnimationFrame(() => {
+    labelTickPending = false
+    if (svgRef.value) applyLabelFilter()
+  })
 }
 
 /** 根据隐藏标签更新节点/连线透明度与可交互性 */
@@ -653,6 +675,10 @@ function drawGraph({ resetView = false } = {}) {
       .on('zoom', (event) => {
         graphTransform = event.transform
         container.attr('transform', event.transform)
+        // 只有跨过档位才重刷标签：滚轮一秒几十个事件，每次遍历全部 text 太重
+        const prevThreshold = labelThreshold()
+        currentZoomK = event.transform.k
+        if (labelThreshold() !== prevThreshold) refreshLabelsOnZoom()
       })
 
   svg.call(zoom)
