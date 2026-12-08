@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import * as d3 from 'd3'
 import ModalShell from '@/components/ModalShell.vue'
@@ -37,6 +37,12 @@ const svgRef = ref(null)
 let drawnNodes = []
 /** 簇凸包层（与 drawGraph 同生命周期） */
 let hullGroupEl = null
+/** 最近一次参与聚类布局的簇列表：切换聚焦时要用它重画药丸（不重算布局） */
+let lastClusterLabelList = null
+// 簇名药丸单独一层，追加在图例/节点之后，保证压在节点上
+let clusterLabelEl = null
+// 下一次仿真结束是否自动「适配窗口」：切分区/改过滤后内容会撑出边界，固定 1.0 会切边
+let fitOnNextEnd = false
 /** 当前布局的簇矩形（主题分区用），凸包画簇名时取它 */
 let cellById = new Map()
 const loading = ref(false)
@@ -339,6 +345,32 @@ const minDegree = ref(0)
 /** 主题分区布局：同簇节点被拉向同一锚点，簇之间用凸包圈出来 */
 const clusterLayout = ref(true)
 
+/** topicMeta 是模块级普通对象（不算响应式），用一个版本号驱动筛选条重算 */
+const topicVersion = ref(0)
+
+/** 当前聚焦的主题（null = 全部）；聚焦时其余簇压暗，用来单看一块 */
+const focusedTopic = ref(null)
+
+/** 筛选条上的主题：按规模取前 12 个 */
+const focusChips = computed(() => {
+  topicVersion.value // 依赖：loadTopics 完成后要重算
+  if (!topicMeta) return []
+  return [...topicMeta.values()]
+      .sort((a, b) => (b.size || 0) - (a.size || 0))
+      .slice(0, 12)
+})
+
+function colorOfTopic(id) {
+  return topicColorOf(id)
+}
+
+function setFocusTopic(id) {
+  focusedTopic.value = focusedTopic.value === id ? null : id
+  applyLabelFilter()
+  paintHulls()
+  if (lastClusterLabelList) paintClusterLabels(lastClusterLabelList)
+}
+
 /** 拉一次聚簇归属：主题着色与「主题分区布局」共用（409/411 个概念有归属，少数未归类为 -1） */
 async function loadTopics() {
   if (topicAssignments) return true
@@ -346,6 +378,7 @@ async function loadTopics() {
     const data = await getTopics()
     topicAssignments = data.assignments || {}
     topicMeta = new Map((data.topics || []).map(tp => [tp.id, tp]))
+  topicVersion.value++
     return true
   } catch (e) {
     ui.toast('加载主题失败：' + (e.message || '未知错误'), 'error')
@@ -439,9 +472,22 @@ function isNodeVisible(d) {
  */
 let currentZoomK = 1
 
+/**
+ * 固定度数阈值（≥5）在 133 个点的大簇里仍然印出几十个名字，中心区照旧糊。
+ * 所以再叠一层「全局配额」：默认视图最多约 20% 的节点带标签，按度数从高到低取，
+ * 取到配额那一名的度数就是这一档的下限；放大后再放宽。
+ */
+let hubLabelThreshold = 5
+
+function recountLabelQuota() {
+  const degrees = graphNodes.map(n => n.degree || 0).sort((a, b) => b - a)
+  const quota = Math.max(18, Math.round(graphNodes.length * 0.12))
+  hubLabelThreshold = degrees.length ? Math.max(3, degrees[Math.min(quota, degrees.length - 1)]) : 5
+}
+
 function labelThreshold() {
-  if (currentZoomK < 1.4) return 5
-  if (currentZoomK < 2.4) return 3
+  if (currentZoomK < 1.4) return hubLabelThreshold
+  if (currentZoomK < 2.4) return Math.max(2, hubLabelThreshold - 2)
   return 2
 }
 
@@ -465,23 +511,45 @@ function applyLabelFilter() {
   const svg = d3.select(svgRef.value)
   const nodeSel = svg.selectAll('circle')
   const linkSel = svg.selectAll('g > line')
-  const labelSel = svg.selectAll('text')
+  const labelSel = svg.selectAll('text.nl')
 
   // 掌握度模式下没考过的节点压暗：演示数据里 411 个概念才测过 10 个，
   // 不压暗的话「已测的 10 个」淹没在一片同色里，看不出重点是哪儿
   const masteryFade = d => (colorMode.value === 'mastery' && !masteryOf(d.name)) ? 0.6 : 1
+  // 聚焦某个主题时，簇外的点压到 0.12、标签直接隐藏
+  const focusFade = d => (focusedTopic.value == null || clusterOf(d) === focusedTopic.value) ? 1 : 0.12
 
   nodeSel
-      .style('opacity', d => isNodeVisible(d) ? masteryFade(d) : 0.08)
+      .style('opacity', d => isNodeVisible(d) ? masteryFade(d) * focusFade(d) : 0.08)
       .style('pointer-events', d => isNodeVisible(d) ? 'auto' : 'none')
-  labelSel.style('opacity', d => {
-    if (!isNodeVisible(d) || !isLabelNode(d)) return 0
-    // 掌握度模式下未测节点的标签压到 0.45：还读得出来是谁，但不再抢已测节点的注意力
-    return masteryFade(d) < 1 ? 0.45 : 1
-  })
+  // 标签去重叠：按度数从高到低依次摆放，与已摆下的标签框相交就这一次不画。
+  // 只靠「度数阈值」管不住大簇中心那几十个名字互相压字，去重叠之后读起来是「每个字都完整」。
+  const candidates = []
+  labelSel.each(function (d) { candidates.push({ el: this, d }) })
+  candidates.sort((a, b) => (b.d.degree || 0) - (a.d.degree || 0))
+  const taken = []
+  for (const c of candidates) {
+    const d = c.d
+    let opacity = 0
+    if (isNodeVisible(d) && isLabelNode(d) && focusFade(d) === 1) {
+      opacity = masteryFade(d) < 1 ? 0.45 : 1
+    }
+    if (opacity > 0) {
+      const size = (d.degree || 0) >= 10 ? 13 : 12
+      const left = (d.x || 0) + nodeRadius(d) + 4
+      const top = (d.y || 0) - size * 0.8
+      const w = Math.max(14, [...String(d.name)].reduce((acc, ch) => acc + (ch.codePointAt(0) > 255 ? 1 : 0.58), 0) * size)
+      const hit = taken.some(b => !(left + w < b.left || b.left + b.w < left || top + size < b.top || b.top + size < top))
+      if (hit) opacity = 0
+      else taken.push({ left, top, w })
+    }
+    c.el.style.opacity = opacity
+  }
   linkSel.style('opacity', d => {
     const visible = isNodeVisible(d.source) && isNodeVisible(d.target)
-    return visible ? (d.cross ? 0.18 : 0.55) : 0.03
+    if (!visible) return 0.03
+    const inFocus = focusFade(d.source) === 1 && focusFade(d.target) === 1
+    return (d.cross ? 0.18 : 0.55) * (inFocus ? 1 : 0.1)
   })
 }
 
@@ -515,11 +583,13 @@ function clearHighlight() {
 
 /** 最小度数变了：按新集合重画，已有位置保留，不会整张图跳走 */
 function redrawByFilter() {
+  fitOnNextEnd = true
   drawGraph({ resetView: false })
 }
 
 /** 主题分区开关：切回自由布局时把坐标清掉，让仿真重新铺开（否则旧位置会把新力「拖住」） */
 async function toggleClusterLayout() {
+  fitOnNextEnd = true
   if (!clusterLayout.value && !(await loadTopics())) return
   clusterLayout.value = !clusterLayout.value
   if (clusterLayout.value) {
@@ -572,6 +642,7 @@ async function loadOverview() {
       ? `图谱共 ${data.totalNodes} 个实体，当前只展示关联度最高的 ${data.nodes.length} 个（双击节点可下钻查看局部）`
       : ''
     graphNodes = (data.nodes || []).map(n => ({ ...n }))
+  recountLabelQuota()
     graphLinks = (data.edges || []).map(e => ({ ...e }))
     drawGraph({ resetView: true })
   } catch (e) {
@@ -853,6 +924,12 @@ function paintHulls() {
         path: convexHullPath(pts),
         cx: d3.mean(pts, p => p[0]),
         cy: d3.mean(pts, p => p[1]),
+        // 簇名要贴在「团块」的左上角，而不是 treemap 格子的左上角：
+        // 格子比团块大一圈，名字会飘在空处，看不出它属于哪一块
+        minX: d3.min(pts, p => p[0]),
+        maxX: d3.max(pts, p => p[0]),
+        minY: d3.min(pts, p => p[1]),
+        maxY: d3.max(pts, p => p[1]),
         cell: cellById.get(id)
       }))
       .filter(d => d.path)
@@ -863,31 +940,96 @@ function paintHulls() {
       .attr('class', 'hull')
       .attr('d', d => d.path)
       .attr('fill', d => topicColorOf(d.id))
-      .attr('fill-opacity', 0.07)
+      .attr('fill-opacity', d => (focusedTopic.value == null || focusedTopic.value === d.id) ? 0.10 : 0.03)
       .attr('stroke', d => topicColorOf(d.id))
-      .attr('stroke-opacity', 0.32)
-      .attr('stroke-width', 1)
+      .attr('stroke-opacity', d => (focusedTopic.value == null || focusedTopic.value === d.id) ? 0.55 : 0.18)
+      .attr('stroke-width', 1.2)
 
-  // 簇名放单元格左上角（不是质心）：质心往往压着节点和节点标签
-  const named = data.filter(d => d.size >= 3 && d.cell)
-  layer.selectAll('text.hull-name')
-      .data(named, d => d.id)
-      .join('text')
-      .attr('class', 'hull-name')
-      .attr('x', d => (d.cell.x0 + d.cell.x1) / 2)
-      .attr('y', d => d.cell.y0 + 15)
-      .attr('text-anchor', 'middle')
+  paintClusterLabels(data.filter(d => d.size >= 3))
+}
+
+/**
+ * 簇名药丸：贴在团块左上角、带簇色圆点与节点数。
+ * 早先只画一行浅灰字，结果「RAG」既是节点名又是簇名，读者分不清哪行是区域标签；
+ * 加药丸底色 + 圆点 + 「· 133」之后，它一眼就是「这一块的名字和规模」。
+ */
+function paintClusterLabels(list) {
+  const layer = clusterLabelEl
+  if (!layer) return
+  lastClusterLabelList = list
+  const nameOf = d => topicMeta?.get(d.id)?.name || ''
+  const sizeOf = d => topicMeta?.get(d.id)?.size ?? d.size
+  // 只给「成规模」的簇挂药丸：20 多个小簇每个都挂一个，药丸本身就成了噪声，
+  // 小簇由上方筛选条列名就够了
+  const shown = list.filter(d => sizeOf(d) >= 12)
+  if (!shown.length) {
+    layer.selectAll('*').remove()
+    return
+  }
+  const widthOf = d => Math.max(64, [...nameOf(d)].length * 11 + String(sizeOf(d)).length * 7 + 44)
+
+  // 药丸会互相压住（相邻簇的左上角很近）：按 y 排序后逐个往下让，
+  // 让出 4px 间隙即可，比「按簇大小挑着画」信息损失小
+  const ordered = [...shown].sort((a, b) => a.minY - b.minY)
+  const placed = []
+  const posOf = new Map()
+  for (const d of ordered) {
+    const w = widthOf(d)
+    // 优先「贴在团块外侧左边」：节点标签都画在节点右下，外侧是空的，
+    // 药丸放这里不会压住任何一个概念名；左边放不下就往右外放，再不行才回到上边
+    let x
+    let y
+    const leftX = d.minX - w - 10
+    const rightX = d.maxX + 10
+    if (leftX >= 8) {
+      x = leftX
+      y = Math.max(8, d.minY + 2)
+    } else if (rightX + w <= 1412) {
+      x = rightX
+      y = Math.max(8, d.minY + 2)
+    } else {
+      x = Math.max(8, Math.min(d.minX - 4, 1412 - w))
+      y = Math.max(8, d.minY - 26)
+    }
+    for (let guard = 0; guard < 40; guard++) {
+      const hit = placed.find(r => !(x + w < r.x || r.x + r.w < x || y + 20 < r.y || r.y + 20 < y))
+      if (!hit) break
+      y = hit.y + hit.h + 4
+    }
+    placed.push({ x, y, w, h: 20 })
+    posOf.set(d.id, { x, y })
+  }
+
+  const g = layer.selectAll('g.cl-name').data(ordered, d => d.id).join('g')
+      .attr('class', 'cl-name')
+      .attr('transform', d => {
+        const pos = posOf.get(d.id)
+        return `translate(${pos.x},${pos.y})`
+      })
+  g.selectAll('rect').data(d => [d]).join('rect')
+      .attr('x', 0).attr('y', 0)
+      .attr('rx', 10)
+      .attr('width', widthOf)
+      .attr('height', 20)
+      .attr('fill', '#ffffff')
+      .attr('fill-opacity', 0.94)
+      .attr('stroke', d => topicColorOf(d.id))
+      .attr('stroke-opacity', 0.6)
+      .attr('stroke-width', 1)
+  g.selectAll('circle.cl-dot').data(d => [d]).join('circle')
+      .attr('class', 'cl-dot')
+      .attr('cx', 11).attr('cy', 10).attr('r', 3.5)
+      .attr('fill', d => topicColorOf(d.id))
+  g.selectAll('text').data(d => [d]).join('text')
+      .attr('x', 19).attr('y', 14)
       .attr('font-size', 11)
       .attr('font-weight', 600)
-      .attr('letter-spacing', '2px')
-      // 簇名统一用浅一档的蓝灰 + 字距拉开：它和节点名同名（Harness 既是一个概念、
-      // 也是一个簇），不做视觉区分会被当成「标签画重了」
-      .attr('fill', '#7c8b9b')
-      .attr('fill-opacity', 0.9)
-      .attr('paint-order', 'stroke')
-      .attr('stroke', '#fbfcfd')
-      .attr('stroke-width', 3)
-      .text(d => topicMeta?.get(d.id)?.name || '')
+      .attr('fill', '#46586b')
+      .text(d => `${nameOf(d)} · ${sizeOf(d)}`)
+  // 聚焦时非当前主题的药丸淡出，避免「已经只看一块了，旁边还挂着一堆名字」
+  g.attr('opacity', d => (focusedTopic.value == null || focusedTopic.value === d.id) ? 1 : 0.28)
+  // 药丸图层要压在节点标签之上，否则密集处会被标签盖掉
+  layer.raise()
 }
 /**
  * 重画力导向图，复用 graphNodes / graphLinks，已有节点位置保留。
@@ -896,6 +1038,7 @@ function paintHulls() {
 function drawGraph({ resetView = false } = {}) {
   const el = svgRef.value
   if (!el) return
+  if (resetView) fitOnNextEnd = true
 
   const width = el.clientWidth
   const height = el.clientHeight
@@ -970,15 +1113,15 @@ function drawGraph({ resetView = false } = {}) {
   const anchorStrength = d => {
     const size = sizes.get(clusterOf(d)) || 0
     if (!size) return 0.05
-    return size > 40 ? 0.10 : size > 15 ? 0.14 : 0.20
+    return size > 40 ? 0.14 : size > 15 ? 0.18 : 0.24
   }
 
   simulation = d3.forceSimulation(nodes)
       .force('link', d3.forceLink(links).id(d => d.id)
           // 簇内短、簇间长：这是「分区」和「不分簇」最大的区别，靠距离差把两块拉开
           .distance(l => (clustered ? (sameCluster(l) ? 38 : 220) : 120))
-          .strength(l => (clustered ? (sameCluster(l) ? 0.85 : 0.02) : 1)))
-      .force('charge', d3.forceManyBody().strength(clustered ? -110 : -400))   // 负值 = 互相排斥
+          .strength(l => (clustered ? (sameCluster(l) ? 0.9 : 0.01) : 1)))
+      .force('charge', d3.forceManyBody().strength(clustered ? -90 : -400))   // 负值 = 互相排斥
       .force('collide', d3.forceCollide().radius(d => nodeRadius(d) + 4))
       .force('x', clustered
           ? d3.forceX(d => anchorOf(d).x).strength(anchorStrength)
@@ -989,9 +1132,15 @@ function drawGraph({ resetView = false } = {}) {
 
   if (clustered) {
     // 仿真过程中点一直在动，凸包跟着抖没意义：停下来再画
-    simulation.on('end', () => paintHulls())
+    simulation.on('end', () => {
+      // 先把点压回画布（字号不变），再按压缩后的坐标画凸包与簇名
+      normalizeLayout()
+      paintHulls()
+      fitOnNextEnd = false
+    })
   } else if (hullGroup) {
     hullGroup.selectAll('*').remove()
+    clusterLabelEl?.selectAll('*').remove()
   }
 
   // ---------- 画连线 ----------
@@ -1036,10 +1185,15 @@ function drawGraph({ resetView = false } = {}) {
       })
 
   // ---------- 画标签 ----------
-  const label = container.append('g')
+  clusterLabelEl = container.append('g').attr('class', 'cluster-labels').style('pointer-events', 'none')
+
+  const label = container.append('g').attr('class', 'node-labels')
       .selectAll('text')
       .data(nodes)
       .join('text')
+      // 加 class：applyLabelFilter 原来用 selectAll('text') 会把簇名药丸的 text 一起
+      // 当成节点标签重设 opacity（d 是主题对象，没有 degree → 全部被写成 0）
+      .attr('class', 'nl')
       .text(d => d.name)
       .attr('font-size', d => (d.degree || 0) >= 10 ? 13 : 12)
       .attr('fill', '#3a4654')
@@ -1078,6 +1232,66 @@ function resetZoom() {
   if (!zoomTarget || !zoomBehavior) return
   graphTransform = null
   zoomTarget.transition().duration(220).call(zoomBehavior.transform, d3.zoomIdentity)
+}
+
+/**
+ * 收敛布局：仿真结束后把整张图等比缩进画布。
+ *
+ * 为什么不直接调 zoom：缩放 transform 会把文字一起缩小（k=0.52 时 11px 变 5.7px，
+ * 等于看不清），而按坐标等比压缩只缩小「点与点的距离」，字号不变。
+ * 只缩不放：内容本来就小于画布时 k=1，不做任何改动。
+ */
+function normalizeLayout(padding = 62) {
+  const el = svgRef.value
+  if (!el || !drawnNodes.length) return
+  const pts = drawnNodes.filter(n => n.x != null && n.y != null)
+  if (pts.length < 2) return
+  const minX = Math.min(...pts.map(n => n.x))
+  const maxX = Math.max(...pts.map(n => n.x))
+  const minY = Math.min(...pts.map(n => n.y))
+  const maxY = Math.max(...pts.map(n => n.y))
+  const dx = Math.max(maxX - minX, 1)
+  const dy = Math.max(maxY - minY, 1)
+  const w = el.clientWidth
+  const h = el.clientHeight
+  const k = Math.min((w - padding * 2) / dx, (h - padding * 2) / dy, 1)
+  if (!(k > 0.05)) return
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  for (const n of pts) {
+    n.x = (n.x - cx) * k + w / 2
+    n.y = (n.y - cy) * k + h / 2
+    // 被拖过的节点有固定坐标，压缩时必须一起挪，否则「钉住」的点会留在原地
+    if (n.fx != null) n.fx = (n.fx - cx) * k + w / 2
+    if (n.fy != null) n.fy = (n.fy - cy) * k + h / 2
+  }
+}
+
+/**
+ * 适配窗口：按节点包围盒算缩放与位移，把整张图放进可视区。
+ * 分区布局把节点铺满整个画布，固定 k=1 时边缘的簇会被工具条和视口切掉，
+ * 所以分区模式默认走「适配」，用户想还原 1:1 再点「复位」。
+ */
+function fitGraph(padding = 56) {
+  if (!zoomTarget || !zoomBehavior || !svgRef.value || !drawnNodes.length) return
+  const el = svgRef.value
+  const w = el.clientWidth
+  const h = el.clientHeight
+  const xs = drawnNodes.map(n => n.x).filter(v => v != null)
+  const ys = drawnNodes.map(n => n.y).filter(v => v != null)
+  if (!xs.length || !ys.length) return
+  const minX = Math.min(...xs)
+  const maxX = Math.max(...xs)
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys)
+  const dx = Math.max(maxX - minX, 1)
+  const dy = Math.max(maxY - minY, 1)
+  const k = Math.max(0.2, Math.min(1.05, Math.min((w - padding * 2) / dx, (h - padding * 2) / dy)))
+  const transform = d3.zoomIdentity
+      .translate(w / 2 - (k * (minX + maxX)) / 2, h / 2 - (k * (minY + maxY)) / 2)
+      .scale(k)
+  graphTransform = transform
+  zoomTarget.transition().duration(260).call(zoomBehavior.transform, transform)
 }
 
 /** 节点半径：度数越大画得越大 */
@@ -1151,6 +1365,22 @@ function dragBehavior() {
 
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
     <p v-if="graphNotice" class="tip info">{{ graphNotice }}</p>
+
+    <!-- 主题筛选条：点一个主题只留这一块，其余压暗；「全部」取消 -->
+    <div v-if="clusterLayout && focusChips.length" class="topic-chips">
+      <button class="tchip" :class="{ on: focusedTopic == null }" @click="setFocusTopic(null)">全部 {{ nodeCount }}</button>
+      <button
+        v-for="c in focusChips"
+        :key="c.id"
+        class="tchip"
+        :class="{ on: focusedTopic === c.id }"
+        :style="focusedTopic === c.id ? { borderColor: colorOfTopic(c.id) } : null"
+        @click="setFocusTopic(c.id)"
+      >
+        <i :style="{ background: colorOfTopic(c.id) }"></i>{{ c.name }} {{ c.size }}
+      </button>
+    </div>
+
 
     <div class="canvas-wrap">
       <svg ref="svgRef" class="canvas"></svg>
@@ -1370,6 +1600,52 @@ function dragBehavior() {
   border-color: var(--color-primary);
   color: var(--color-primary-dark);
   background: #eef4fa;
+}
+
+/* 主题筛选条：压在画布左上，横向可滚，不抢画布空间 */
+.topic-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 24px 9px;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+  flex: none;
+}
+
+.tchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 12px;
+  border: 1px solid rgba(120, 140, 160, 0.35);
+  background: rgba(255, 255, 255, 0.9);
+  color: #5b6b7c;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.tchip i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.tchip:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.tchip.on {
+  border-color: var(--color-primary);
+  color: #22303c;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(40, 60, 80, 0.12);
 }
 
 .zoom-ctl {
