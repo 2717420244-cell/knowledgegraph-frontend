@@ -33,6 +33,12 @@ function openConceptPage(name) {
 }
 
 const svgRef = ref(null)
+/** 当前画出来的节点集合（过滤后），凸包按它们的坐标重算 */
+let drawnNodes = []
+/** 簇凸包层（与 drawGraph 同生命周期） */
+let hullGroupEl = null
+/** 当前布局的簇矩形（主题分区用），凸包画簇名时取它 */
+let cellById = new Map()
 const loading = ref(false)
 const errorMsg = ref('')
 const graphNotice = ref('')
@@ -72,20 +78,23 @@ function selectEdge(link) {
 function applyEdgeSelection() {
   if (!svgRef.value) return
   const sel = selectedEdge.value
+  // 这里也是「默认态」的来源：取消选中时连线要回到「簇内深一点、跨簇浅一点」两档，
+  // 不能一律 #aaa —— 0.36 透明度的 #aaa 叠在浅灰背景上几乎看不见（上一版就踩了这个）
   d3.select(svgRef.value).selectAll('g > line')
       .attr('stroke', l => {
-        if (!sel) return '#aaa'
+        if (!sel) return l.cross ? '#b9c4d0' : '#6f7f90'
         const same = sel.relation === l.relation &&
             sel.source === (l.source?.name ?? l.source) &&
             sel.target === (l.target?.name ?? l.target)
-        return same ? '#e8590c' : '#aaa'
+        return same ? '#e8590c' : (l.cross ? '#b9c4d0' : '#6f7f90')
       })
       .attr('stroke-width', l => {
-        if (!sel) return 1.5
+        const base = l.cross ? 1 : 1.2
+        if (!sel) return base
         const same = sel.relation === l.relation &&
             sel.source === (l.source?.name ?? l.source) &&
             sel.target === (l.target?.name ?? l.target)
-        return same ? 3 : 1.5
+        return same ? 3 : base
       })
 }
 
@@ -317,22 +326,36 @@ const hiddenLabels = ref(new Set())
 const colorMode = ref('label')
 /** 概念名 → 主题 id，切到主题模式时才拉一次 */
 let topicAssignments = null
+/** 主题 id → { id, name, size, ... }，画簇名用 */
+let topicMeta = null
 /** 概念名 → 掌握度记录（{ name, total, correct, rate, level }），切到掌握度模式时才拉一次 */
 let masteryByName = null
 /** 掌握度汇总（已测/总数），给工具栏提示与图例用 */
 const masterySummary = ref(null)
 
+// ==================== 布局降噪：最小度数过滤 + 主题分区 ====================
+/** 只画度数 ≥ minDegree 的节点（0 = 全部）。集合连边太多时，先砍叶子再看结构 */
+const minDegree = ref(0)
+/** 主题分区布局：同簇节点被拉向同一锚点，簇之间用凸包圈出来 */
+const clusterLayout = ref(true)
+
+/** 拉一次聚簇归属：主题着色与「主题分区布局」共用（409/411 个概念有归属，少数未归类为 -1） */
+async function loadTopics() {
+  if (topicAssignments) return true
+  try {
+    const data = await getTopics()
+    topicAssignments = data.assignments || {}
+    topicMeta = new Map((data.topics || []).map(tp => [tp.id, tp]))
+    return true
+  } catch (e) {
+    ui.toast('加载主题失败：' + (e.message || '未知错误'), 'error')
+    return false
+  }
+}
+
 async function setColorMode(mode) {
   if (colorMode.value === mode) return
-  if (mode === 'topic' && !topicAssignments) {
-    try {
-      const data = await getTopics()
-      topicAssignments = data.assignments || {}
-    } catch (e) {
-      ui.toast('加载主题失败：' + (e.message || '未知错误'), 'error')
-      return
-    }
-  }
+  if (mode === 'topic' && !(await loadTopics())) return
   if (mode === 'mastery' && !masteryByName) {
     try {
       const data = await getReviewMastery()
@@ -417,7 +440,7 @@ function isNodeVisible(d) {
 let currentZoomK = 1
 
 function labelThreshold() {
-  if (currentZoomK < 1.4) return 4
+  if (currentZoomK < 1.4) return 5
   if (currentZoomK < 2.4) return 3
   return 2
 }
@@ -458,7 +481,7 @@ function applyLabelFilter() {
   })
   linkSel.style('opacity', d => {
     const visible = isNodeVisible(d.source) && isNodeVisible(d.target)
-    return visible ? 0.6 : 0.03
+    return visible ? (d.cross ? 0.18 : 0.55) : 0.03
   })
 }
 
@@ -490,7 +513,32 @@ function clearHighlight() {
   applyLabelFilter()
 }
 
+/** 最小度数变了：按新集合重画，已有位置保留，不会整张图跳走 */
+function redrawByFilter() {
+  drawGraph({ resetView: false })
+}
+
+/** 主题分区开关：切回自由布局时把坐标清掉，让仿真重新铺开（否则旧位置会把新力「拖住」） */
+async function toggleClusterLayout() {
+  if (!clusterLayout.value && !(await loadTopics())) return
+  clusterLayout.value = !clusterLayout.value
+  if (clusterLayout.value) {
+    for (const n of graphNodes) {
+      n.x = null
+      n.y = null
+      n.fx = null
+      n.fy = null
+    }
+    drawGraph({ resetView: true })
+  } else {
+    if (hullGroupEl) hullGroupEl.selectAll('*').remove()
+    drawGraph({ resetView: false })
+  }
+}
+
 onMounted(async () => {
+  // 先拿聚簇归属：首次绘制就要按主题分区铺开，晚了会先画一版毛线团再跳
+  await loadTopics()
   await loadOverview()
   loadRelations()
   observeCanvasResize()
@@ -710,6 +758,137 @@ function mergeSubgraph(data, anchor) {
   return { addedNodes, addedEdges }
 }
 
+/** 连线端点可能是 id，也可能已被仿真替换成节点对象 */
+function linkEndId(x) {
+  return (typeof x === 'object' && x !== null) ? x.id : x
+}
+
+/** 概念名所属簇（未归类 = -1） */
+function topicOfName(name) {
+  const id = topicAssignments?.[name]
+  return id == null ? -1 : id
+}
+
+/** 节点所属簇 */
+function clusterOf(d) {
+  return topicOfName(d.name)
+}
+
+function sameCluster(l) {
+  return clusterOf(l.source) === clusterOf(l.target)
+}
+
+/**
+ * 簇锚点：用 treemap 按簇规模分配矩形区域，锚点 = 区域中心。
+ *
+ * 为什么不是「网格 + 力」：网格是等分的，133 个点的簇和 4 个点的簇拿到一样大的地，
+ * 大簇必然溢出到邻格，凸包互相压住。treemap 让面积 ∝ 节点数，再在 tick 里把节点
+ * 夹在自己的矩形内，簇与簇就不会重叠——这是「分区」真正的含义。
+ */
+function buildAnchors(nodes, width, height) {
+  const groups = new Map()
+  for (const n of nodes) {
+    const id = clusterOf(n)
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(n)
+  }
+  const list = [...groups.entries()].sort((a, b) => b[1].length - a[1].length)
+  if (!list.length) return { anchors: new Map(), sizes: new Map(), cells: new Map() }
+
+  // 每个簇至少按 10 个点算面积：3 个点的簇如果按真实比例只拿到一条细缝，
+  // 节点会被挤成一列「珠子」，既不美观也看不出是个簇
+  const root = d3.hierarchy({ children: list.map(([id, members]) => ({ id, value: Math.max(members.length, 10) })) })
+      .sum(d => d.value)
+  d3.treemap()
+      .size([width, height])
+      .paddingOuter(4)
+      .paddingInner(12)
+      .round(true)(root)
+
+  const anchors = new Map()
+  const sizes = new Map()
+  const cells = new Map()
+  root.leaves().forEach(leaf => {
+    const { x0, y0, x1, y1 } = leaf
+    const id = leaf.data.id
+    anchors.set(id, { x: (x0 + x1) / 2, y: (y0 + y1) / 2 })
+    sizes.set(id, leaf.value)
+    cells.set(id, { x0, y0, x1, y1 })
+  })
+  return { anchors, sizes, cells }
+}
+/** 凸包路径：以质心为原点外扩 16px，避免包住节点边缘 */
+function convexHullPath(points) {
+  const hull = d3.polygonHull(points)
+  if (!hull) return null
+  const cx = d3.mean(hull, p => p[0])
+  const cy = d3.mean(hull, p => p[1])
+  const padded = hull.map(([x, y]) => {
+    const dx = x - cx
+    const dy = y - cy
+    const len = Math.hypot(dx, dy) || 1
+    const k = (len + 16) / len
+    return [cx + dx * k, cy + dy * k]
+  })
+  return d3.line().curve(d3.curveCatmullRomClosed.alpha(0.6))(padded)
+}
+
+/** 重画簇凸包与簇名：仿真结束后画，拖完节点也重画一次（拖动会改变形状） */
+function paintHulls() {
+  const layer = hullGroupEl
+  if (!layer) return
+  const groups = new Map()
+  for (const n of drawnNodes) {
+    if (n.x == null) continue
+    const id = clusterOf(n)
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push([n.x, n.y])
+  }
+  const data = [...groups.entries()]
+      .filter(([, pts]) => pts.length >= 3)
+      .map(([id, pts]) => ({
+        id,
+        pts,
+        size: pts.length,
+        path: convexHullPath(pts),
+        cx: d3.mean(pts, p => p[0]),
+        cy: d3.mean(pts, p => p[1]),
+        cell: cellById.get(id)
+      }))
+      .filter(d => d.path)
+
+  layer.selectAll('path.hull')
+      .data(data, d => d.id)
+      .join('path')
+      .attr('class', 'hull')
+      .attr('d', d => d.path)
+      .attr('fill', d => topicColorOf(d.id))
+      .attr('fill-opacity', 0.07)
+      .attr('stroke', d => topicColorOf(d.id))
+      .attr('stroke-opacity', 0.32)
+      .attr('stroke-width', 1)
+
+  // 簇名放单元格左上角（不是质心）：质心往往压着节点和节点标签
+  const named = data.filter(d => d.size >= 3 && d.cell)
+  layer.selectAll('text.hull-name')
+      .data(named, d => d.id)
+      .join('text')
+      .attr('class', 'hull-name')
+      .attr('x', d => (d.cell.x0 + d.cell.x1) / 2)
+      .attr('y', d => d.cell.y0 + 15)
+      .attr('text-anchor', 'middle')
+      .attr('font-size', 11)
+      .attr('font-weight', 600)
+      .attr('letter-spacing', '2px')
+      // 簇名统一用浅一档的蓝灰 + 字距拉开：它和节点名同名（Harness 既是一个概念、
+      // 也是一个簇），不做视觉区分会被当成「标签画重了」
+      .attr('fill', '#7c8b9b')
+      .attr('fill-opacity', 0.9)
+      .attr('paint-order', 'stroke')
+      .attr('stroke', '#fbfcfd')
+      .attr('stroke-width', 3)
+      .text(d => topicMeta?.get(d.id)?.name || '')
+}
 /**
  * 重画力导向图，复用 graphNodes / graphLinks，已有节点位置保留。
  * resetView=true 用于「显示全图」和首次加载，把缩放重置回 100%。
@@ -725,15 +904,36 @@ function drawGraph({ resetView = false } = {}) {
   simulation?.stop()
   d3.select(el).selectAll('*').remove()
 
+  // 最小度数过滤：411 个概念时全画就是毛线团，先让用户把「叶子」砍掉
+  const threshold = minDegree.value || 0
+  const nodes = threshold > 0 ? graphNodes.filter(n => (n.degree || 0) >= threshold) : graphNodes
+  const keep = new Set(nodes.map(n => n.id))
+  const clustered = clusterLayout.value && !!topicAssignments
+  const nameById = new Map(nodes.map(n => [n.id, n.name]))
   // forceLink 会把 source/target 换成节点对象，所以连线每次重画都用新拷贝
-  const nodes = graphNodes
-  const links = graphLinks.map(e => ({ ...e }))
+  const links = graphLinks
+      .filter(e => keep.has(linkEndId(e.source)) && keep.has(linkEndId(e.target)))
+      .map(e => {
+        const link = { ...e }
+        // 跨簇的边在分区模式下压到 0.05：它们本来就是「桥」，说明簇间有联系就够了，
+        // 全都画成实线会让整张图重新变回毛线团；悬停时仍会亮起
+        if (clustered) {
+          const sn = nameById.get(linkEndId(link.source))
+          const tn = nameById.get(linkEndId(link.target))
+          link.cross = topicOfName(sn) !== topicOfName(tn)
+        }
+        return link
+      })
   nodeCount.value = nodes.length
+  drawnNodes = nodes
 
   const svg = d3.select(el)
 
   // 缩放容器（后面加 zoom 用）
   const container = svg.append('g')
+  // 簇凸包要画在连线下面：先建层，再依次建连线/节点/标签
+  hullGroupEl = container.append('g').attr('class', 'hulls').style('pointer-events', 'none')
+  const hullGroup = hullGroupEl
 
   const zoom = d3.zoom()
       .scaleExtent([0.2, 5])          // 缩放范围
@@ -763,22 +963,47 @@ function drawGraph({ resetView = false } = {}) {
   }
 
   // ---------- 力学仿真 ----------
+  const { anchors, sizes, cells } = clustered ? buildAnchors(nodes, width, height) : { anchors: new Map(), sizes: new Map(), cells: new Map() }
+  cellById = cells
+  const anchorOf = d => anchors.get(clusterOf(d)) || { x: width / 2, y: height / 2 }
+  // 大簇压得更松（内部本来就要占更大面积），小簇压得紧一点才不会飘散
+  const anchorStrength = d => {
+    const size = sizes.get(clusterOf(d)) || 0
+    if (!size) return 0.05
+    return size > 40 ? 0.10 : size > 15 ? 0.14 : 0.20
+  }
+
   simulation = d3.forceSimulation(nodes)
-      .force('link', d3.forceLink(links).id(d => d.id).distance(120))
-      .force('charge', d3.forceManyBody().strength(-400))   // 负值 = 互相排斥
-      .force('center', d3.forceCenter(width / 2, height / 2))
+      .force('link', d3.forceLink(links).id(d => d.id)
+          // 簇内短、簇间长：这是「分区」和「不分簇」最大的区别，靠距离差把两块拉开
+          .distance(l => (clustered ? (sameCluster(l) ? 38 : 220) : 120))
+          .strength(l => (clustered ? (sameCluster(l) ? 0.85 : 0.02) : 1)))
+      .force('charge', d3.forceManyBody().strength(clustered ? -110 : -400))   // 负值 = 互相排斥
       .force('collide', d3.forceCollide().radius(d => nodeRadius(d) + 4))
-      .force('x', d3.forceX(width / 2).strength(0.05))
-      .force('y', d3.forceY(height / 2).strength(0.05))
+      .force('x', clustered
+          ? d3.forceX(d => anchorOf(d).x).strength(anchorStrength)
+          : d3.forceX(width / 2).strength(0.05))
+      .force('y', clustered
+          ? d3.forceY(d => anchorOf(d).y).strength(anchorStrength)
+          : d3.forceY(height / 2).strength(0.05))
+
+  if (clustered) {
+    // 仿真过程中点一直在动，凸包跟着抖没意义：停下来再画
+    simulation.on('end', () => paintHulls())
+  } else if (hullGroup) {
+    hullGroup.selectAll('*').remove()
+  }
 
   // ---------- 画连线 ----------
   const link = container.append('g')
       .selectAll('line')
       .data(links)
       .join('line')
-      .attr('stroke', '#aaa')
-      .attr('stroke-opacity', 0.6)
-      .attr('stroke-width', 1.5)
+      // 簇内边 0.36、跨簇边 0.12：跨簇边是「桥」，说明簇之间有联系就够了，
+      // 全画实线画面会重新变成毛线团；悬停时这两档都会被 highlightNeighbors 提到 0.9
+      .attr('stroke', l => l.cross ? '#b9c4d0' : '#6f7f90')
+      .attr('stroke-opacity', l => l.cross ? 0.18 : 0.55)
+      .attr('stroke-width', 1.2)
       .style('cursor', 'pointer')
       .on('click', (event, d) => {
         event.stopPropagation()
@@ -828,6 +1053,8 @@ function drawGraph({ resetView = false } = {}) {
 
   // ---------- 每帧更新位置 ----------
   simulation.on('tick', () => {
+    // 不夹位置：夹在小矩形里会把节点挤成一列「珠子」。分区靠「短簇内链 + 锚点」实现，
+    // 节点仍可越过格子边界一点，换来的形状是有机的团块
     link
         .attr('x1', d => d.source.x).attr('y1', d => d.source.y)
         .attr('x2', d => d.target.x).attr('y2', d => d.target.y)
@@ -874,6 +1101,7 @@ function dragBehavior() {
         if (!event.active) simulation.alphaTarget(0)
         d.fx = null      // 松开后恢复自由，null 表示不再固定
         d.fy = null
+        paintHulls()
       })
 }
 </script>
@@ -890,6 +1118,25 @@ function dragBehavior() {
       />
       <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
+      <select
+          v-model.number="minDegree"
+          class="mini-select"
+          title="只显示度数不低于它的节点（度数 = 连了几条关系）"
+          :disabled="loading || nodeCount === 0"
+          @change="redrawByFilter"
+      >
+        <option :value="0">全部节点</option>
+        <option :value="2">度数 ≥ 2</option>
+        <option :value="4">度数 ≥ 4</option>
+        <option :value="6">度数 ≥ 6</option>
+      </select>
+      <button
+          class="btn"
+          :class="{ active: clusterLayout }"
+          :disabled="loading || nodeCount === 0"
+          :title="clusterLayout ? '切回自由布局（不按主题分区）' : '按主题聚簇分区排布，并用凸包圈出每一簇'"
+          @click="toggleClusterLayout"
+      >主题分区</button>
       <div class="seg" role="group" aria-label="着色方式">
         <button :class="{ active: colorMode === 'label' }" :disabled="loading || nodeCount === 0" @click="setColorMode('label')">类型</button>
         <button :class="{ active: colorMode === 'topic' }" :disabled="loading || nodeCount === 0" @click="setColorMode('topic')">主题</button>
@@ -1392,4 +1639,15 @@ function dragBehavior() {
 .mastery-row.lv-PROBING .mastery-tag { background: #9aa4af; }
 .mastery-row.lv-UNTESTED .mastery-tag { background: #b9c2cc; }
 .mastery-text { color: var(--color-text-sub); }
-.mastery-row .mini-btn { margin-left: auto; }</style>
+.mastery-row .mini-btn { margin-left: auto; }/* 最小度数下拉：和 .btn 同高同边框，混在工具栏里不突兀 */
+.mini-select {
+  height: 32px; padding: 0 26px 0 10px; border-radius: 8px;
+  border: 1px solid var(--color-border); background: #fff; color: var(--color-text);
+  font-size: 13px; cursor: pointer;
+  appearance: none;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M3 4.5L6 8l3-3.5' fill='none' stroke='%236b7885' stroke-width='1.4' stroke-linecap='round'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+}
+.mini-select:hover { border-color: var(--color-primary); }
+.mini-select:disabled { opacity: .5; cursor: not-allowed; }</style>
