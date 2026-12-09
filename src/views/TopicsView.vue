@@ -38,6 +38,10 @@ function percent(v) {
 function openConcept(name) {
   router.push('/concepts/' + encodeURIComponent(name))
 }
+
+function openNote(id) {
+  router.push('/notes/' + id)
+}
 </script>
 
 <template>
@@ -86,7 +90,9 @@ function openConcept(name) {
           <button class="topic-head" @click="toggleTopic(t.id)">
             <i class="topic-dot" :style="{ background: topicColorOf(t.id) }"></i>
             <span class="topic-name">{{ t.name }}</span>
-            <span class="topic-size">{{ t.size }} 个概念 · {{ t.edgeCount }} 条内部关系</span>
+            <span class="topic-size">
+              {{ t.size }} 个概念 · {{ t.edgeCount }} 条内部关系<template v-if="t.noteCount"> · {{ t.noteCount }} 篇笔记</template>
+            </span>
             <span v-if="t.leafCount" class="topic-leaf">单线 {{ t.leafCount }}</span>
             <span class="arrow">{{ openId === t.id ? '▾' : '▸' }}</span>
           </button>
@@ -102,6 +108,21 @@ function openConcept(name) {
               >
                 {{ c.name }}<i>{{ c.degree }}</i>
               </button>
+            </div>
+            <div v-if="t.notes && t.notes.length" class="body-block">
+              <span class="body-label">由这几篇笔记支撑</span>
+              <button
+                v-for="n in t.notes"
+                :key="'note-' + t.id + '-' + n.id"
+                class="chip note"
+                :title="n.title + ' · 为这个主题贡献了 ' + n.concepts + ' 个概念'"
+                @click="openNote(n.id)"
+              >
+                <span class="note-title">{{ n.title }}</span><i>{{ n.concepts }}</i>
+              </button>
+              <span v-if="t.noteCount > t.notes.length" class="note-more">
+                共 {{ t.noteCount }} 篇，点开概念页看全部
+              </span>
             </div>
             <div v-if="t.bridges.length" class="body-block">
               <span class="body-label">连向其他主题</span>
@@ -178,6 +199,23 @@ function openConcept(name) {
   font-variant-numeric: tabular-nums;
 }
 .card .name { font-size: 12.5px; color: var(--color-text-muted); margin-top: 2px; }
+
+/* 笔记 chip：标题可能很长，单行截断；右边的数字是「它为这个主题贡献了几个概念」 */
+.chip.note {
+  max-width: 320px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  line-height: 26px;
+}
+.chip.note .note-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip.note i { flex: none; }
+.note-more { font-size: 12px; color: var(--color-text-muted); align-self: center; }
 .card .hint { font-size: 11.5px; color: var(--color-text-faint); margin-top: 4px; line-height: 1.5; }
 
 .list { margin: 0 24px 18px; }
