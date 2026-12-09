@@ -11,7 +11,7 @@ const ui = useUiStore()
 /** 一轮 10 题，约两分钟。再多就成了考试，不像复习 */
 const SESSION_SIZE = 10
 
-const TYPE_LABEL = { RELATION: '关系类型', DIRECTION: '关系方向', MULTIHOP: '多跳关联' }
+const TYPE_LABEL = { CLOZE: '填空（选填）', RELATION: '关系类型', DIRECTION: '关系方向', MULTIHOP: '多跳关联' }
 const DIFFICULTY_LABEL = { HARD: '难', NORMAL: '中', EASY: '易' }
 
 const loading = ref(false)
@@ -305,7 +305,7 @@ onMounted(async () => {
       </div>
 
       <section class="panel">
-        <h3 class="prompt">{{ current.prompt }}</h3>
+        <h3 class="prompt" :class="{ cloze: current.type === 'CLOZE' }">{{ current.prompt }}</h3>
 
         <div class="options">
           <button
@@ -462,6 +462,13 @@ onMounted(async () => {
   height: 100%;
   background: var(--color-primary);
   transition: width 0.25s ease;
+}
+
+.prompt.cloze {
+  font-size: 19px;
+  line-height: 1.95;
+  font-weight: 600;
+  letter-spacing: 0.2px;
 }
 
 .prompt {
