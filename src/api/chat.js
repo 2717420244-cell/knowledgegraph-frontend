@@ -81,7 +81,11 @@ export async function streamChat({ question, conversationId }, { onMeta, onDelta
           finished = true
           onError?.(new Error(JSON.parse(evt.data).msg || '生成失败'))
         }
+        // 收到 done/error 就主动收尾：后端 complete() 之后连接可能还挂着
+        // （实测 45s 内没有被关闭），等着 read() 返回 done 会一直卡在「生成中」
+        if (finished) break
       }
+      if (finished) break
     }
   } finally {
     try {

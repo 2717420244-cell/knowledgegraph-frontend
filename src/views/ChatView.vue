@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   askQuestion,
   clearHistory,
@@ -25,6 +26,9 @@ const input = ref('')
 /** 左侧会话列表 */
 const conversations = ref([])
 const conversationsLoading = ref(false)
+const route = useRoute()
+const router = useRouter()
+
 /** 当前会话 id；null 表示「新对话」，第一次提问后才落库 */
 const activeId = ref(null)
 const loadingMessages = ref(false)
@@ -410,6 +414,17 @@ async function clearAll() {
 
 onMounted(async () => {
   await loadConversations()
+  // 从图谱「问它」进来：?q= 带着问题。开一条新对话直接问，
+  // 不复用上一次的上下文（否则「问它」会悄悄带上别人问过的历史）
+  const incoming = typeof route.query.q === 'string' ? route.query.q.trim() : ''
+  if (incoming) {
+    newChat()
+    input.value = incoming
+    await send()
+    // 清掉 query：刷新页面不该再问一遍
+    router.replace({ path: '/chat' })
+    return
+  }
   const first = conversations.value[0]
   if (first) {
     await openConversation(first)

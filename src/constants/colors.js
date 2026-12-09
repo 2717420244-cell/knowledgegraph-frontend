@@ -64,3 +64,24 @@ export const MASTERY_LABELS = {
 export function masteryColorOf(level) {
   return MASTERY_COLORS[level] || MASTERY_COLORS.UNTESTED
 }
+
+/**
+ * 缺口配色：图谱页「按缺口着色」用。
+ *
+ * 三档按节点度数（去掉 CONTAINS 之后的实体间关系数）分：
+ * 0 度 = 完全孤立，1—2 度 = 单线概念，>=3 = 正常。
+ * 这里刻意不用「红黄绿」：缺口不是一个分数，而是「这块还没连上」，
+ * 所以孤立/单线用暖色提示，正常的用中性灰，把注意力留给缺口本身。
+ */
+export const GAP_COLORS = {
+  ISOLATED: '#d1495b',
+  LEAF: '#e8b44a',
+  OK: '#aab4c0'
+}
+
+export function gapColorOf(degree) {
+  const d = degree || 0
+  if (d <= 0) return GAP_COLORS.ISOLATED
+  if (d <= 2) return GAP_COLORS.LEAF
+  return GAP_COLORS.OK
+}

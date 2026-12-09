@@ -17,7 +17,7 @@ import {
   exportGraph
 } from '@/api/graph'
 import { createNote, parseNote } from '@/api/notes'
-import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf } from '@/constants/colors'
+import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf, GAP_COLORS, gapColorOf } from '@/constants/colors'
 import { getReviewMastery } from '@/api/review'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
@@ -402,6 +402,14 @@ async function setColorMode(mode) {
       return
     }
   }
+  // 缺口模式要看的就是低度数节点，而默认过滤是「度数 ≥ 3」——不先卸掉过滤，
+  // 点开缺口模式会得到一张「一个缺口都没有」的图
+  if (mode === 'gap' && minDegree.value !== 0) {
+    minDegree.value = 0
+    colorMode.value = mode
+    redrawByFilter()
+    return
+  }
   colorMode.value = mode
   applyNodeColors()
   // 掌握度模式要压暗未测节点，这一步在 applyLabelFilter 里，必须一起刷
@@ -417,6 +425,9 @@ function nodeFill(d) {
   if (colorMode.value === 'mastery') {
     return masteryColorOf(masteryByName?.get(d.name)?.level)
   }
+  if (colorMode.value === 'gap') {
+    return gapColorOf(d.degree)
+  }
   return colorOf(d.label)
 }
 
@@ -428,6 +439,29 @@ function masteryOf(name) {
 /** 去练这一块：带上概念名跳自测页，出题会聚焦到它的邻域 */
 function practiceConcept(name) {
   router.push(`/review?focus=${encodeURIComponent(name)}`)
+}
+
+/** 顶部提示：三种模式各说各的，缺口模式要顺带告诉用户「已临时显示全部节点」 */
+const hintText = computed(() => {
+  if (colorMode.value === 'mastery') {
+    return `颜色 = 掌握度 · 已测 ${masterySummary?.testedCount ?? 0} / ${masterySummary?.conceptCount ?? 0} 个概念 · 灰 = 还没考过`
+  }
+  if (colorMode.value === 'gap') {
+    const low = graphNodes.filter(n => (n.degree || 0) <= 2).length
+    return `颜色 = 缺口 · 孤立/单线 ${low} 个（已临时显示全部节点）· 点红黄节点看它只连了谁`
+  }
+  return '单击查看详情 · 双击展开邻居 · 点连线可纠错 · 滚轮缩放'
+})
+
+/** 从画布上取度数：抽屉里的详情接口不带 degree，图上这份才有 */
+function degreeOf(name) {
+  const n = graphNodes.find(x => x.name === name)
+  return n ? (n.degree || 0) : null
+}
+
+/** 「问它」：带着概念名跳问答页，那边会开新对话直接提问 */
+function askAbout(name) {
+  router.push({ path: '/chat', query: { q: `「${name}」是什么？它在我的笔记里和哪些概念相关？` } })
 }
 
 /** 只重刷已画节点的填充色，不重跑力学仿真（画面不跳） */
@@ -470,6 +504,20 @@ function isNodeVisible(d) {
  *   其余     → 度数 ≥2（放大后空间够，次要概念也该有名字）
  * 悬停时 highlightNeighbors 会点亮整片邻居，不受这个阈值限制。
  */
+/** 固定种子：同一份数据每次打开都得同一张图，截图可对比、演示时位置可复述 */
+const LAYOUT_SEED = 20261208
+
+/** mulberry32：小而稳的 32 位 PRNG（d3 的 jiggle 需要 randomSource） */
+function mulberry32(seed) {
+  let a = seed >>> 0
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
 let currentZoomK = 1
 
 /**
@@ -502,12 +550,15 @@ function refreshLabelsOnZoom() {
   labelTickPending = true
   requestAnimationFrame(() => {
     labelTickPending = false
+    if (!svgRef.value) return
     if (svgRef.value) applyLabelFilter()
   })
 }
 
 /** 根据隐藏标签更新节点/连线透明度与可交互性 */
 function applyLabelFilter() {
+  // 卸载后可能还有排队的一帧 rAF 回调，此时 svgRef 已是 null
+  if (!svgRef.value) return
   const svg = d3.select(svgRef.value)
   const nodeSel = svg.selectAll('circle')
   const linkSel = svg.selectAll('g > line')
@@ -516,11 +567,21 @@ function applyLabelFilter() {
   // 掌握度模式下没考过的节点压暗：演示数据里 411 个概念才测过 10 个，
   // 不压暗的话「已测的 10 个」淹没在一片同色里，看不出重点是哪儿
   const masteryFade = d => (colorMode.value === 'mastery' && !masteryOf(d.name)) ? 0.6 : 1
+
+/** 缺口模式只让「孤立/单线」的节点保持正常亮度，连接充分的节点压暗 */
+const gapFade = d => (colorMode.value !== 'gap' || (d.degree || 0) <= 2) ? 1 : 0.35
+
+/** 当前节点是否该有标签：缺口模式下低度数节点即使低于配额也要标出来（那才是要看的） */
+function labelEligible(d) {
+  // 缺口模式不给低度数节点加标签：200 个「单线概念」全标出来会把画布铺满小字。
+  // 颜色已经能看出哪块是缺口，点开抽屉再说它叫什么、只连了谁。
+  return isNodeVisible(d) && isLabelNode(d)
+}
   // 聚焦某个主题时，簇外的点压到 0.12、标签直接隐藏
   const focusFade = d => (focusedTopic.value == null || clusterOf(d) === focusedTopic.value) ? 1 : 0.12
 
   nodeSel
-      .style('opacity', d => isNodeVisible(d) ? masteryFade(d) * focusFade(d) : 0.08)
+      .style('opacity', d => isNodeVisible(d) ? masteryFade(d) * gapFade(d) * focusFade(d) : 0.08)
       .style('pointer-events', d => isNodeVisible(d) ? 'auto' : 'none')
   // 标签去重叠：按度数从高到低依次摆放，与已摆下的标签框相交就这一次不画。
   // 只靠「度数阈值」管不住大簇中心那几十个名字互相压字，去重叠之后读起来是「每个字都完整」。
@@ -531,8 +592,8 @@ function applyLabelFilter() {
   for (const c of candidates) {
     const d = c.d
     let opacity = 0
-    if (isNodeVisible(d) && isLabelNode(d) && focusFade(d) === 1) {
-      opacity = masteryFade(d) < 1 ? 0.45 : 1
+    if (labelEligible(d) && focusFade(d) === 1) {
+      opacity = Math.min(masteryFade(d), gapFade(d)) < 1 ? 0.45 : 1
     }
     if (opacity > 0) {
       const size = (d.degree || 0) >= 10 ? 13 : 12
@@ -906,6 +967,11 @@ function convexHullPath(points) {
 
 /** 重画簇凸包与簇名：仿真结束后画，拖完节点也重画一次（拖动会改变形状） */
 function paintHulls() {
+  // 缺口模式不画凸包：凸包讲「这块属于哪个主题」，而这一模式看「谁只连了一两根线」
+  if (colorMode.value === 'gap') {
+    if (hullGroupEl) hullGroupEl.selectAll('*').remove()
+    return
+  }
   const layer = hullGroupEl
   if (!layer) return
   const groups = new Map()
@@ -954,6 +1020,10 @@ function paintHulls() {
  * 加药丸底色 + 圆点 + 「· 133」之后，它一眼就是「这一块的名字和规模」。
  */
 function paintClusterLabels(list) {
+  if (colorMode.value === 'gap') {
+    if (clusterLabelEl) clusterLabelEl.selectAll('*').remove()
+    return
+  }
   const layer = clusterLabelEl
   if (!layer) return
   lastClusterLabelList = list
@@ -1120,6 +1190,9 @@ function drawGraph({ resetView = false } = {}) {
 
   settled = false
   simulation = d3.forceSimulation(nodes)
+      // 固定随机源：d3 的 manyBody/link/collide 在退化情形下会用 jiggle 打散对称，
+      // 默认走 Math.random → 每次刷新布局都不一样。给定种子后同一份数据位置可复现
+      .randomSource(mulberry32(LAYOUT_SEED))
       .force('link', d3.forceLink(links).id(d => d.id)
           // 簇内短、簇间长：这是「分区」和「不分簇」最大的区别，靠距离差把两块拉开
           .distance(l => (clustered ? (sameCluster(l) ? 38 : 220) : 120))
@@ -1405,11 +1478,13 @@ function dragBehavior() {
         <button :class="{ active: colorMode === 'topic' }" :disabled="loading || nodeCount === 0" @click="setColorMode('topic')">主题</button>
         <button :class="{ active: colorMode === 'mastery' }" :disabled="loading || nodeCount === 0"
                 title="按答题记录给节点上色：绿=掌握、黄=凑合、红=薄弱、灰=未测" @click="setColorMode('mastery')">掌握度</button>
+        <button :class="{ active: colorMode === 'gap' }" :disabled="loading || nodeCount === 0"
+                title="标出「没连上」的概念：红=完全孤立，黄=只连 1—2 条边，灰=连接充分" @click="setColorMode('gap')">缺口</button>
       </div>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphPng">导出 PNG</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="exportGraphJson">导出 JSON</button>
       <span class="spacer"></span>
-      <span class="hint-text">{{ colorMode === 'mastery' ? `颜色 = 掌握度 · 已测 ${masterySummary?.testedCount ?? 0} / ${masterySummary?.conceptCount ?? 0} 个概念 · 灰 = 还没考过` : '单击查看详情 · 双击展开邻居 · 点连线可纠错 · 滚轮缩放' }}</span>
+      <span class="hint-text">{{ hintText }}</span>
     </div>
 
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
@@ -1451,6 +1526,23 @@ function dragBehavior() {
         </button>
         <p class="desc">{{ selectedNode.description || '暂无描述' }}</p>
 
+        <!-- 三个出口：图谱只负责「发起动作」，答案和题目都落在各自页面里 -->
+        <div class="drawer-quick">
+          <button class="btn primary sm" @click="askAbout(selectedNode.name)">问它</button>
+          <button class="btn sm" @click="practiceConcept(selectedNode.name)">考它</button>
+          <button class="btn sm" title="在概念页看它的依赖顺序与出处" @click="openConceptPage(selectedNode.name)">概念页</button>
+        </div>
+
+        <p v-if="colorMode === 'gap'" class="gap-line" :class="'g-' + degreeOf(selectedNode.name)">
+          <template v-if="degreeOf(selectedNode.name) === 0">
+            它在图里没有任何关系 —— 完全孤立。补一篇提到它的笔记，或从邻居连一条边过来。
+          </template>
+          <template v-else-if="degreeOf(selectedNode.name) !== null && degreeOf(selectedNode.name) <= 2">
+            它只连了 {{ degreeOf(selectedNode.name) }} 条边 —— 属于「单线概念」，往来自笔记里补它的上下文最有价值。
+          </template>
+          <template v-else>连接充分（{{ degreeOf(selectedNode.name) }} 条关系），不是缺口。</template>
+        </p>
+
         <!-- 掌握度：把「这个点考得怎么样」放进节点详情，和图上的颜色互为解释 -->
         <div class="mastery-row" :class="'lv-' + (masteryOf(selectedNode.name)?.level || 'UNTESTED')">
           <span class="mastery-tag">
@@ -1465,9 +1557,6 @@ function dragBehavior() {
           <template v-else>
             <span class="mastery-text">还没有关于它的答题记录</span>
           </template>
-          <button class="mini-btn" @click="practiceConcept(selectedNode.name)">
-            {{ masteryOf(selectedNode.name) ? '再练几道' : '去测一组' }}
-          </button>
         </div>
 
         <h4>关联知识点</h4>
@@ -1535,6 +1624,12 @@ function dragBehavior() {
             {{ label }}
           </span>
           <span class="legend-note">颜色 = 主题聚簇，明细见「主题」页 · 灰色 = 未归类</span>
+        </template>
+        <template v-else-if="colorMode === 'gap'">
+          <span class="legend-item static"><i :style="{ background: GAP_COLORS.ISOLATED }"></i>完全孤立</span>
+          <span class="legend-item static"><i :style="{ background: GAP_COLORS.LEAF }"></i>单线（1—2 条边）</span>
+          <span class="legend-item static"><i :style="{ background: GAP_COLORS.OK }"></i>连接充分</span>
+          <span class="legend-note">点红色/黄色节点看它只连了谁 · 「去补一篇笔记」比「再多加一个功能」更能减少缺口</span>
         </template>
         <template v-else>
           <!-- 掌握度模式：颜色说明 + 与统计页对齐的数字，避免「图上一片灰但不知道为什么」-->
@@ -1851,6 +1946,34 @@ function dragBehavior() {
 .neighbor-text { flex: 1; min-width: 0; word-break: break-all; }
 .neighbor-ops { display: flex; gap: 4px; flex-shrink: 0; }
 .empty-row { color: var(--color-text-faint); }
+
+.drawer-quick {
+  display: flex;
+  gap: 6px;
+  margin: 10px 0 2px;
+}
+
+.drawer-quick .btn {
+  flex: 1;
+  padding: 6px 8px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+/* 缺口模式下抽屉顶部的解释：用左侧色条区分「孤立 / 单线 / 正常」 */
+.gap-line {
+  margin: 8px 0 0;
+  padding: 7px 9px;
+  font-size: 12px;
+  line-height: 1.6;
+  border-radius: 6px;
+  background: #f7f8fa;
+  border-left: 3px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+
+.gap-line.g-0 { border-left-color: #d1495b; background: #fdf0f1; color: #8c2f3a; }
+.gap-line.g-1, .gap-line.g-2 { border-left-color: #e8b44a; background: #fdf7e8; color: #7a5a12; }
 
 .drawer-actions {
   position: sticky;
