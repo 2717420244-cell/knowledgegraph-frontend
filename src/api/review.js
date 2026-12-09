@@ -6,10 +6,15 @@ import request from './request'
  * 服务端不返回答案——答案由服务端在判分时重算，客户端拿不到也就无法「先看答案再选」。
  *
  * @param {number} size   题目数（1—30）
- * @param {string} [focus] 只考这个概念的可用关系；不足时服务端会放宽，并用 focusFallback 说明
+ * @param {string} [focus]  只考这个概念的可用关系；不足时服务端会放宽，并用 focusFallback 说明
+ * @param {string} [target] 按图谱的「前置优先」顺序出题（目标概念排最后，越远的前置越靠前）
  */
-export const getReviewSession = (size = 10, focus = '') =>
-  request.get('/review/session', { params: focus ? { size, focus } : { size } })
+export const getReviewSession = (size = 10, focus = '', target = '') => {
+  const params = { size }
+  if (focus) params.focus = focus
+  if (target) params.target = target
+  return request.get('/review/session', { params })
+}
 
 /**
  * 提交一道题的作答。

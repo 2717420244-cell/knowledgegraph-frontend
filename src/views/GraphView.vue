@@ -437,6 +437,11 @@ function masteryOf(name) {
 }
 
 /** 去练这一块：带上概念名跳自测页，出题会聚焦到它的邻域 */
+function orderReview(name) {
+  // 顺序由后端按图的前置关系算：目标排最后，越远的前置越靠前
+  router.push({ path: '/review', query: { target: name } })
+}
+
 function practiceConcept(name) {
   router.push(`/review?focus=${encodeURIComponent(name)}`)
 }
@@ -1530,6 +1535,7 @@ function dragBehavior() {
         <div class="drawer-quick">
           <button class="btn primary sm" @click="askAbout(selectedNode.name)">问它</button>
           <button class="btn sm" @click="practiceConcept(selectedNode.name)">考它</button>
+          <button class="btn sm" @click="orderReview(selectedNode.name)">按顺序复习</button>
           <button class="btn sm" title="在概念页看它的依赖顺序与出处" @click="openConceptPage(selectedNode.name)">概念页</button>
         </div>
 

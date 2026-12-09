@@ -28,6 +28,8 @@ const loadError = ref('')
 const plan = ref(null)
 /** 本次聚焦的概念；为空表示随机出题（可从 /review?focus=xxx 带进来） */
 const focusName = ref('')
+/** 顺序复习的目标概念（来自 ?target=），由后端按图中的前置关系排队 */
+const orderTarget = ref('')
 
 const current = computed(() => questions.value[index.value] ?? null)
 const answered = computed(() => feedback.value !== null)
@@ -103,7 +105,7 @@ async function start(focus = focusName.value) {
   index.value = 0
   questions.value = []
   try {
-    const data = await getReviewSession(SESSION_SIZE, focusName.value || undefined)
+    const data = await getReviewSession(SESSION_SIZE, focusName.value || undefined, orderTarget.value || undefined)
     questions.value = data?.questions ?? []
     meta.value = {
       poolSize: data?.poolSize ?? 0,
@@ -178,7 +180,9 @@ function goDashboard() {
 }
 
 onMounted(async () => {
-  const queryFocus = String(route.query.focus || '').trim()
+  // ?target=概念名：按图谱的前置顺序出题（后端算顺序，前端只负责把名字传过去）
+  orderTarget.value = String(route.query.target || '').trim()
+  const queryFocus = orderTarget.value ? '' : String(route.query.focus || '').trim()
   if (queryFocus) focusName.value = queryFocus
   await loadPlan()
   await start()
