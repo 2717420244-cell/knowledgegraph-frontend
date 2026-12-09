@@ -10,7 +10,8 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getNote, parseNote, deleteNote } from '@/api/notes'
+import { getNote, parseNote, deleteNote, getNoteGraph } from '@/api/notes'
+import NoteMiniGraph from '@/components/NoteMiniGraph.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { noteToMarkdown, statusText } from '@/utils/export-format'
 import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
@@ -24,6 +25,10 @@ const note = ref(null)
 const loading = ref(true)
 const errorMsg = ref('')
 const parsing = ref(false)
+/** 这篇笔记在图谱里的那一块：本篇实体 + 一跳外连邻居 */
+const noteGraph = ref({ nodes: [], edges: [], totalNodes: 0 })
+const graphLoading = ref(false)
+const graphError = ref('')
 
 const noteId = computed(() => Number(route.params.id))
 const bodyHtml = computed(() =>
@@ -60,11 +65,45 @@ async function load() {
   errorMsg.value = ''
   try {
     note.value = await getNote(noteId.value)
+    loadGraph()
   } catch (e) {
     errorMsg.value = e.message || '笔记不存在或已被删除'
   } finally {
     loading.value = false
   }
+}
+
+/**
+ * 小图独立加载：图谱服务慢或挂了，正文照样能读——这是这一页的主次。
+ */
+async function loadGraph() {
+  graphLoading.value = true
+  graphError.value = ''
+  try {
+    const data = await getNoteGraph(noteId.value)
+    noteGraph.value = {
+      nodes: data?.nodes || [],
+      edges: data?.edges || [],
+      totalNodes: data?.totalNodes || 0
+    }
+  } catch (e) {
+    graphError.value = e.message || '图谱加载失败'
+    noteGraph.value = { nodes: [], edges: [], totalNodes: 0 }
+  } finally {
+    graphLoading.value = false
+  }
+}
+
+const innerNodes = computed(() => noteGraph.value.nodes.filter(n => !n.external))
+const outerCount = computed(() => noteGraph.value.nodes.length - innerNodes.value.length)
+
+function openConcept(name) {
+  if (!name) return
+  router.push(`/concepts/${encodeURIComponent(name)}`)
+}
+
+function openGraph() {
+  router.push('/graph')
 }
 
 async function parse() {
@@ -149,7 +188,8 @@ function formatTime(value) {
       <button class="btn ghost inline" @click="backToList">回到笔记列表</button>
     </p>
 
-    <article v-else-if="note" class="paper">
+    <div v-else-if="note" class="detail-layout">
+      <article class="paper">
       <h1 class="paper-title">{{ note.title }}</h1>
       <p class="paper-meta">
         <span class="badge" :class="note.status">{{ statusText(note.status) }}</span>
@@ -165,7 +205,38 @@ function formatTime(value) {
       <p v-if="note.status === 'draft'" class="paper-hint">
         这篇笔记还没解析，标题和正文还不会进入图谱，问答也引用不到它。
       </p>
-    </article>
+      </article>
+
+      <aside class="graph-rail">
+        <div class="rail-card">
+          <div class="rail-head">
+            <h3>这篇笔记的图谱</h3>
+            <button class="btn ghost sm" @click="openGraph">去图谱页 →</button>
+          </div>
+
+          <p v-if="graphLoading" class="tip">加载中…</p>
+          <p v-else-if="graphError" class="tip error">{{ graphError }}</p>
+          <p v-else-if="note.status === 'draft'" class="tip">
+            解析后这里会显示它抽出的概念，以及这些概念在整张图里连到了谁。
+          </p>
+
+          <template v-else>
+            <p class="rail-stat">
+              <strong>{{ innerNodes.length }}</strong> 个概念
+              <span class="sep">·</span>
+              <strong>{{ noteGraph.edges.length }}</strong> 条关系
+              <span v-if="outerCount" class="sep">·</span>
+              <span v-if="outerCount">连着 {{ outerCount }} 个相邻概念</span>
+            </p>
+            <NoteMiniGraph :nodes="noteGraph.nodes" :edges="noteGraph.edges" @open="openConcept" />
+            <p class="rail-legend">
+              <i class="dot solid"></i> 本篇概念
+              <i class="dot hollow"></i> 相邻概念（点开进概念页）
+            </p>
+          </template>
+        </div>
+      </aside>
+    </div>
   </div>
 </template>
 
@@ -176,6 +247,97 @@ function formatTime(value) {
   padding: 0 0 56px;
   background: var(--color-bg);
   overflow-y: auto;
+}
+
+/* 正文 + 右侧小图。窄屏（<1100px）小图落到正文下面，不挤正文宽度 */
+.detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 18px;
+  align-items: start;
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 18px 24px 0;
+}
+
+.graph-rail {
+  position: sticky;
+  top: 16px;
+}
+
+.rail-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  padding: 14px 16px 16px;
+}
+
+.rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.rail-head h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-text);
+}
+
+.rail-stat {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--color-text-2);
+}
+
+.rail-stat strong {
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.rail-stat .sep {
+  margin: 0 4px;
+  color: var(--color-text-3);
+}
+
+.rail-legend {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--color-text-3);
+}
+
+.rail-legend .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  margin-left: 4px;
+}
+
+.rail-legend .dot.solid {
+  background: #4e79a7;
+  margin-left: 0;
+}
+
+.rail-legend .dot.hollow {
+  background: #fff;
+  border: 1.4px solid #b6c2cf;
+}
+
+@media (max-width: 1100px) {
+  .detail-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .graph-rail {
+    position: static;
+  }
 }
 
 .page-bar {

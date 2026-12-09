@@ -42,3 +42,9 @@ export const importNoteFile = (file) => {
   fd.append('file', file)
   return request.post('/notes/import', fd)
 }
+/**
+ * 单篇笔记贡献的图谱：它抽出的实体（external=false）+ 一跳外连邻居（external=true）。
+ * 阅读页右侧的小图用它；没解析过时返回空 nodes。
+ */
+export const getNoteGraph = (id) =>
+  request.get(`/notes/${id}/graph`)
