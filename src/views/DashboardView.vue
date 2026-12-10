@@ -262,11 +262,11 @@ function renderRadar() {
 
   const topics = radarTopics.value
   radarChart.setOption({
-    title: { text: '学习画像（按主题的正确率）', left: 'center', textStyle: { fontSize: 14 } },
+    title: { text: '学习画像（按主题的掌握度）', left: 'center', textStyle: { fontSize: 14 } },
     tooltip: {
       trigger: 'item',
       formatter: () => topics.map(t =>
-        `${t.topicName}：${percent(t.rate)}（测 ${t.tested}/${t.size} 个概念）`
+        `${t.topicName}：${percent(t.rate)}（测 ${t.tested}/${t.size} 个概念，没测的按 0 计）`
       ).join('<br/>')
     },
     radar: {
@@ -280,7 +280,7 @@ function renderRadar() {
       type: 'radar',
       data: [{
         value: topics.map(t => Math.round((t.rate || 0) * 100)),
-        name: '正确率',
+        name: '掌握度',
         areaStyle: { color: 'rgba(78,121,167,0.28)' },
         lineStyle: { color: '#4e79a7' },
         itemStyle: { color: '#4e79a7' },
@@ -555,7 +555,7 @@ function openConcept(name) {
           <!-- 学习画像雷达图：主题条回答「哪块弱」，雷达回答「整体形状」——一眼看出偏科 -->
           <div v-if="mastery.testedCount" class="chart-box radar-box">
             <div ref="radarRef" class="chart radar"></div>
-            <p class="radar-note">维度 = 最大的 {{ radarTopics.length }} 个主题 · 数值 = 该主题答题正确率 · 悬停看每个主题的作答量</p>
+            <p class="radar-note">维度 = 最大的 {{ radarTopics.length }} 个主题 · 数值 = 该主题的掌握度（组内每个概念的掌握程度取平均，没测过的概念按 0 计） · 悬停看每个主题的作答量</p>
           </div>
 
           <!-- 按主题分组：平铺清单只说「哪几个点不会」，聚到主题才能回答「这块是不是整体没吃透」 -->
@@ -572,7 +572,7 @@ function openConcept(name) {
                 <i class="weak" :style="{ width: topicSeg(t, t.weak) }"></i>
                 <i class="probing" :style="{ width: topicSeg(t, t.probing) }"></i>
               </span>
-              <span class="m-topic-meta">测 {{ t.tested }}/{{ t.size }} · 正确率 {{ percent(t.rate) }}</span>
+              <span class="m-topic-meta">测 {{ t.tested }}/{{ t.size }} · 掌握 {{ percent(t.rate) }}</span>
             </div>
           </div>
         </template>
