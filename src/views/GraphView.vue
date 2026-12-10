@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import * as d3 from 'd3'
 import ModalShell from '@/components/ModalShell.vue'
@@ -80,28 +80,15 @@ function selectEdge(link) {
   applyEdgeSelection()
 }
 
-/** 高亮当前选中的那条边（其余恢复默认灰色） */
+/**
+ * 选中某条边 —— 这里只告诉统一的视觉出口「现在选的是谁」，不再自己算 stroke。
+ *
+ * 上一版在这里同时负责「默认态」：取消选中时把连线一律重置成 #aaa，把
+ * 「簇内深一点、跨簇浅一点」两档打回一个白底上看不见的灰。原因是样式有两个入口
+ * （创建时一处、状态切换时一处），改一处就会出现「初始正确、一交互就回退」。
+ */
 function applyEdgeSelection() {
-  if (!svgRef.value) return
-  const sel = selectedEdge.value
-  // 这里也是「默认态」的来源：取消选中时连线要回到「簇内深一点、跨簇浅一点」两档，
-  // 不能一律 #aaa —— 0.36 透明度的 #aaa 叠在浅灰背景上几乎看不见（上一版就踩了这个）
-  d3.select(svgRef.value).selectAll('g > line')
-      .attr('stroke', l => {
-        if (!sel) return l.cross ? '#b9c4d0' : '#6f7f90'
-        const same = sel.relation === l.relation &&
-            sel.source === (l.source?.name ?? l.source) &&
-            sel.target === (l.target?.name ?? l.target)
-        return same ? '#e8590c' : (l.cross ? '#b9c4d0' : '#6f7f90')
-      })
-      .attr('stroke-width', l => {
-        const base = l.cross ? 1 : 1.2
-        if (!sel) return base
-        const same = sel.relation === l.relation &&
-            sel.source === (l.source?.name ?? l.source) &&
-            sel.target === (l.target?.name ?? l.target)
-        return same ? 3 : base
-      })
+  applyVisualState()
 }
 
 function clearEdgeSelection() {
@@ -342,6 +329,10 @@ const masterySummary = ref(null)
 // ==================== 布局降噪：最小度数过滤 + 主题分区 ====================
 /** 只画度数 ≥ minDegree 的节点（0 = 全部）。集合连边太多时，先砍叶子再看结构 */
 const minDegree = ref(3)
+/** 进「缺口」模式前的最小度数：离开时要还回去，见 setColorMode */
+let minDegreeBeforeGap = null
+/** 进聚光灯前的最小度数：聚光灯可能临时放开过滤让邻居显形，退出时也要还回去 */
+let minDegreeBeforeSpotlight = null
 /** 主题分区布局：同簇节点被拉向同一锚点，簇之间用凸包圈出来 */
 const clusterLayout = ref(false)
 
@@ -403,9 +394,21 @@ async function setColorMode(mode) {
     }
   }
   // 缺口模式要看的就是低度数节点，而默认过滤是「度数 ≥ 3」——不先卸掉过滤，
-  // 点开缺口模式会得到一张「一个缺口都没有」的图
-  if (mode === 'gap' && minDegree.value !== 0) {
-    minDegree.value = 0
+  // 点开缺口模式会得到一张「一个缺口都没有」的图。
+  // 离开时必须把它还回去：否则切回「类型」后 200 多个低度数节点全冒出来，
+  // 看起来像「凭空多了一堆不明节点」（缺陷 P-04），而且过滤变了要重画、布局也跟着变。
+  if (mode === 'gap') {
+    if (minDegree.value !== 0) {
+      minDegreeBeforeGap = minDegree.value
+      minDegree.value = 0
+      colorMode.value = mode
+      redrawByFilter()
+      return
+    }
+  } else if (colorMode.value === 'gap' && minDegreeBeforeGap != null && minDegree.value === 0) {
+    // 只在用户没有在缺口模式里手动改过过滤时才恢复，改过就尊重他的选择
+    minDegree.value = minDegreeBeforeGap
+    minDegreeBeforeGap = null
     colorMode.value = mode
     redrawByFilter()
     return
@@ -469,18 +472,8 @@ function askAbout(name) {
   router.push({ path: '/chat', query: { q: `「${name}」是什么？它在我的笔记里和哪些概念相关？` } })
 }
 
-/** 只重刷已画节点的填充色，不重跑力学仿真（画面不跳） */
-function applyNodeColors() {
-  if (!svgRef.value) return
-  d3.select(svgRef.value).selectAll('circle')
-      .attr('fill', nodeFill)
-      // 测过的节点外圈带掌握度色：不进「掌握度」模式也能一眼看到「这几个是考过的」
-      .attr('stroke', d => {
-        const m = masteryOf(d.name)
-        return m ? masteryColorOf(m.level) : '#fff'
-      })
-      .attr('stroke-width', d => (masteryOf(d.name) ? 3 : 2))
-}
+// applyNodeColors 已并入 applyVisualState（见下）：颜色、透明度、半径、选中态、悬停态
+// 现在只有一个出口，否则每加一个视觉维度就要在四处各改一遍。
 
 /** 图例点击：隐藏/显示某类实体 */
 function toggleLabel(label) {
@@ -560,44 +553,341 @@ function refreshLabelsOnZoom() {
   })
 }
 
-/** 根据隐藏标签更新节点/连线透明度与可交互性 */
-function applyLabelFilter() {
+// ---------- 统一视觉出口 ----------
+// 节点透明度由四个维度相乘：掌握度（未测压暗）、缺口（连接充分压暗）、主题聚焦（簇外压暗）、
+// 悬停邻居（非邻居压暗），后面还要叠「聚光灯」一档。这些以前散在
+// applyLabelFilter / applyNodeColors / highlightNeighbors / applyEdgeSelection 四处各写一遍，
+// 每加一个维度就要改四遍，漏一处就是「初始正确、一交互就回退」。
+/** 掌握度：没考过的节点压暗（411 个概念只测过 10 个，不压暗就看不出重点是哪儿） */
+function masteryFade(d) { return colorMode.value === 'mastery' && !masteryOf(d.name) ? 0.6 : 1 }
+/** 缺口：只让「孤立/单线」的节点保持正常亮度，连接充分的压暗 */
+function gapFade(d) { return colorMode.value !== 'gap' || (d.degree || 0) <= 2 ? 1 : 0.35 }
+/** 主题聚焦：簇外压到 0.12、标签直接隐藏 */
+function focusFade(d) { return focusedTopic.value == null || clusterOf(d) === focusedTopic.value ? 1 : 0.12 }
+
+// ==================== 聚光灯：三档视野 ====================
+/**
+ * 0 = 全图；1 = 本主题（一个簇）；2 = 纵列（目标 + 前置 / 后继）；3 = 单节点（+ 一跳邻居）。
+ *
+ * 聚光灯不是「最小度数过滤」的替代，它回答的是另一个问题：过滤回答「谁重要」，
+ * 聚光灯回答「我现在在讲哪一块」。演示时从全图收进一块、再收进一条链，
+ * 是同一个动作的三档，不用换页面，也不用再造第二张图。
+ */
+const spotlightTier = ref(0)
+const spotlightName = ref('')
+/** 光里的节点数（Set 本身不是响应式，单独记一个数字给状态条用） */
+const spotlightSize = ref(0)
+/** 允许保持亮度的节点名；null = 全部正常 */
+let spotlightSet = null
+
+function inSpotlight(d) { return spotlightSet == null || spotlightSet.has(d.name) }
+function spotlightFade(d) { return inSpotlight(d) ? 1 : 0.04 }
+
+/** 连线：两端都在光里才亮；只有一端在时压到 0.08（桥线还看得出方向，但不抢视线） */
+function linkSpotFade(l) {
+  if (!spotlightSet) return 1
+  const s = l.source?.name ?? idToName.get(l.source)
+  const t = l.target?.name ?? idToName.get(l.target)
+  return spotlightSet.has(s) && spotlightSet.has(t) ? 1 : 0.08
+}
+
+/** 数据换了一批（重画 / 下钻）后，优先级走廊要跟着重算 */
+const graphVersion = ref(0)
+
+/** 进纵列时节点被 fx/fy 钉死，退出必须放开，否则再也不能拖动、布局也不再自适应 */
+function unfreezeAll() {
+  for (const n of graphNodes) { n.fx = null; n.fy = null }
+  simulation?.alpha(0.5).restart()
+}
+
+function clearSpotlight() {
+  if (spotlightTier.value === 0) return
+  spotlightTier.value = 0
+  spotlightName.value = ''
+  spotlightSet = null
+  spotlightSize.value = 0
+  unfreezeAll()
+  // 聚光灯放开过的度数过滤要还原，否则退出后凭空多出两百多个节点
+  // （和缺口模式那个 P-04 是同一个坑：临时改过过滤就得负责改回来）
+  if (minDegreeBeforeSpotlight != null && minDegree.value === 0) {
+    minDegree.value = minDegreeBeforeSpotlight
+    minDegreeBeforeSpotlight = null
+    drawGraph({ resetView: false })
+  }
+  applyVisualState()
+  if (clusterLayout.value) paintHulls()
+}
+
+/** 两张按关系类型算的邻接表：out = 「我依赖谁」，inc = 「谁依赖我」 */
+function typedAdjacency() {
+  const out = new Map()
+  const inc = new Map()
+  const nm = v => (v && typeof v === 'object' ? v.name : (idToName.get(v) ?? String(v)))
+  for (const l of graphLinks) {
+    if (!TYPED_RELATIONS.has(l.relation)) continue
+    const s = nm(l.source)
+    const t = nm(l.target)
+    if (!out.has(s)) out.set(s, new Set())
+    out.get(s).add(t)
+    if (!inc.has(t)) inc.set(t, new Set())
+    inc.get(t).add(s)
+  }
+  return { out, inc }
+}
+
+/** 从 start 沿 map 走 depth 层，返回逐层的名字（不含 start，不重复） */
+function walkLevels(start, map, depth) {
+  const seen = new Set()
+  const rows = []
+  let frontier = [start]
+  for (let d = 0; d < depth; d++) {
+    const next = []
+    for (const cur of frontier) {
+      for (const nb of map.get(cur) || []) {
+        if (nb === start || seen.has(nb)) continue
+        seen.add(nb)
+        next.push(nb)
+      }
+    }
+    if (!next.length) break
+    rows.push(next)
+    frontier = next
+  }
+  return rows
+}
+
+/** 档 1：一个主题（簇）。复用主题聚簇的 assignments，不再算第二套分组 */
+async function spotlightTopic(id, name) {
+  if (id == null || id === -1) {
+    ui.toast('这个概念没有归入任何主题（未归类），先看它的单节点视图', 'warning')
+    return
+  }
+  if (!(await loadTopics())) return
+  const names = new Set(
+      Object.entries(topicAssignments || {}).filter(([, v]) => v === id).map(([k]) => k)
+  )
+  if (!names.size) {
+    ui.toast('这个主题还没有概念', 'warning')
+    return
+  }
+  spotlightTier.value = 1
+  spotlightName.value = name || topicMeta?.get(id)?.name || '主题'
+  spotlightSet = names
+  spotlightSize.value = names.size
+  applyVisualState()
+  // 一簇 133 个点在原布局里是散在四周的，不拉近就等于「什么都没突出」
+  nextTick(() => fitNodeSet(graphNodes.filter(n => names.has(n.name)), 80, 0.8))
+  if (clusterLayout.value) paintHulls()
+}
+
+/**
+ * 档 2/3：目标 + 前置（沿 out 出边）在上、后继（沿 inc 入边）在下，竖排成一条「纵列」。
+ * 档 3 只留一跳邻居，用来看「这一个点到底连着谁」。
+ */
+function spotlightAround(name, tier = 2) {
+  const self = graphNodes.find(n => n.name === name)
+  if (!self) {
+    ui.toast('这个节点当前没画出来，先点「显示全图」', 'warning')
+    return
+  }
+  const { out, inc } = typedAdjacency()
+  const up = tier === 2 ? walkLevels(name, out, 2) : []
+  const down = tier === 2 ? walkLevels(name, inc, 2) : []
+  const names = new Set([name, ...up.flat(), ...down.flat()])
+  if (tier === 3) {
+    for (const nb of out.get(name) || []) names.add(nb)
+    for (const nb of inc.get(name) || []) names.add(nb)
+  }
+
+  // 目标的一跳邻居可能因为「度数 ≥ 3」根本没画出来；聚光灯要先保证人在画布上
+  const onCanvas = new Set(drawnNodes.map(n => n.name))
+  if ([...names].some(n => !onCanvas.has(n)) && minDegree.value !== 0) {
+    minDegreeBeforeSpotlight = minDegree.value
+    minDegree.value = 0
+    drawGraph({ resetView: false })
+  }
+
+  spotlightTier.value = tier
+  spotlightName.value = name
+  spotlightSet = names
+  spotlightSize.value = names.size
+  if (tier === 2 && (up.length || down.length)) arrangeColumn(name, up, down)
+  applyVisualState()
+  // 档 3 只剩目标与一跳邻居，视口不拉近的话画面大半是空的
+  if (tier === 3) nextTick(() => fitNodeSet(graphNodes.filter(n => names.has(n.name)), 90, 0.9))
+}
+
+/** 纵列排布：前置在上、目标居中、后继在下，同层横向摊开，全部 fx/fy 钉住 */
+function arrangeColumn(name, up, down) {
+  const el = svgRef.value
+  if (!el) return
+  const box = el.getBoundingClientRect()
+  // 右侧详情抽屉占 ~330px，纵列要整列避开它：可用宽度 = 画布宽 - 抽屉 - 左右留白
+  const shell = el.closest('.canvas-wrap')?.getBoundingClientRect() || box
+  const avail = Math.max(340, shell.width - 440)
+  const cx = 60 + avail / 2
+  const cy = shell.height / 2
+  const rowH = 92
+  const place = (rows, sign) => {
+    rows.forEach((row, depth) => {
+      const y = cy + sign * rowH * (depth + 1)
+      // 同层按名字排序：同一份数据两次排出来必须一模一样，否则演示时「刚才那个在右边」说不出口
+      const sorted = [...row].sort((a, b) => a.localeCompare(b, 'zh'))
+      // 行内间距按可用宽度收：一行 7 个点时 96px 会顶到抽屉上，把最右边的名字切掉
+      const spacing = Math.min(96, (avail - 90) / Math.max(1, sorted.length - 1))
+      sorted.forEach((n, i) => {
+        const node = graphNodes.find(x => x.name === n)
+        if (!node) return
+        const x = cx + (i - (sorted.length - 1) / 2) * spacing
+        node.fx = x
+        node.fy = y
+        node.x = x
+        node.y = y
+      })
+    })
+  }
+  place(up, -1)
+  place(down, 1)
+  const target = graphNodes.find(n => n.name === name)
+  if (target) {
+    target.fx = cx
+    target.fy = cy
+    target.x = cx
+    target.y = cy
+  }
+  // 直接停仿真、自己把坐标写进 DOM。交给 tick 不行：重画后那次 normalizeLayout
+  // 会按 bbox 重新压缩所有坐标，刚排好的纵列会被重新压成一团（第一版就是这么没的）
+  simulation?.stop()
+  settled = true
+  applyPositionsNow()
+}
+
+/**
+ * 优先级走廊：状态 → 桥接数 → 度数 → 名字。
+ * 状态序 WEAK → SHAKY → PROBING → UNTESTED；已掌握的直接不进队列。
+ * 空账号（全未测）时自动退化成「桥多的先测」——这正是冷启动该问的第一个问题：
+ * 「哪一块答对答错都能说明一片」。
+ */
+const priorityQueue = computed(() => {
+  graphVersion.value
+  topicVersion.value
+  masterySummary.value
+  const clusterIdOf = n => {
+    const id = topicAssignments?.[n]
+    return id == null ? -1 : id
+  }
+  const cross = new Map()
+  for (const node of graphNodes) {
+    const own = clusterIdOf(node.name)
+    const set = new Set()
+    for (const l of graphLinks) {
+      const s = l.source?.name ?? idToName.get(l.source) ?? l.source
+      const t = l.target?.name ?? idToName.get(l.target) ?? l.target
+      const other = s === node.name ? t : t === node.name ? s : null
+      if (!other) continue
+      const id = clusterIdOf(other)
+      if (id !== -1 && id !== own) set.add(id)
+    }
+    cross.set(node.name, set.size)
+  }
+  const rankOf = level => (
+      level === 'WEAK' ? 0 : level === 'SHAKY' ? 1 : level === 'PROBING' ? 2 : level === 'UNTESTED' ? 3 : 4
+  )
+  return graphNodes
+      .map(n => {
+        const m = masteryOf(n.name)
+        return {
+          name: n.name,
+          level: m ? m.level : 'UNTESTED',
+          degree: n.degree || 0,
+          cross: cross.get(n.name) || 0,
+          rate: m?.rate ?? null,
+          total: m?.total ?? 0
+        }
+      })
+      .filter(r => r.level !== 'MASTERED')
+      .sort((a, b) => rankOf(a.level) - rankOf(b.level)
+          || b.cross - a.cross
+          || b.degree - a.degree
+          || a.name.localeCompare(b.name, 'zh'))
+      .slice(0, 12)
+})
+
+/** 走廊里点一行：进纵列聚光灯 + 打开抽屉（抽屉里能直接「考它」「按顺序复习」） */
+function pickPriority(row) {
+  spotlightAround(row.name, 2)
+  const node = drawnNodes.find(n => n.name === row.name)
+  if (node) selectNode(node)
+}
+
+/** 光里有多少个节点：状态条上给一个具体数字，避免「压暗了但还是满屏」的错觉 */
+const spotlightCount = computed(() => (spotlightTier.value > 0 ? spotlightSize.value : nodeCount.value))
+
+/** 簇名（给「本主题」按钮做提示文本；未归类时退回节点名） */
+function clusterNameOf(d) {
+  const id = clusterOf(d)
+  return (id != null && id !== -1 && topicMeta?.get(id)?.name) || d.name
+}
+
+/** 悬停：只记录「谁被悬停 + 它的邻居」，样式统一由 applyVisualState 给 */
+let hoverId = null
+let hoverNeighbors = null
+function hoverFade(d) {
+  if (hoverId == null || !hoverNeighbors) return 1
+  return hoverNeighbors.has(d.id) ? 1 : 0.12
+}
+function hoverLinkFade(l) {
+  if (hoverId == null) return 1
+  return (l.source.id === hoverId || l.target.id === hoverId) ? 1 : 0.04
+}
+
+function nodeOpacity(d) {
+  if (!isNodeVisible(d)) return 0.08
+  return masteryFade(d) * gapFade(d) * focusFade(d) * hoverFade(d) * spotlightFade(d)
+}
+
+/** 连线两档默认态：簇内深、跨簇浅（跨簇边是「桥」，有联系就够了，全画实线会变毛线团） */
+function linkBaseColor(l) { return l.cross ? '#b9c4d0' : '#6f7f90' }
+function linkBaseOpacity(l) { return l.cross ? 0.18 : 0.55 }
+function isSelectedLink(l) {
+  const sel = selectedEdge.value
+  if (!sel) return false
+  return sel.relation === l.relation &&
+      sel.source === (l.source?.name ?? l.source) &&
+      sel.target === (l.target?.name ?? l.target)
+}
+
+/**
+ * 画布的视觉状态只有一个出口：填充、外圈、透明度、标签去重叠、连线的颜色与粗细。
+ * 任何交互（切模式、悬停、选中边、缩放跨档）都只改状态，再调它一次。
+ */
+function applyVisualState() {
   // 卸载后可能还有排队的一帧 rAF 回调，此时 svgRef 已是 null
   if (!svgRef.value) return
   const svg = d3.select(svgRef.value)
-  const nodeSel = svg.selectAll('circle')
-  const linkSel = svg.selectAll('g > line')
-  const labelSel = svg.selectAll('text.nl')
 
-  // 掌握度模式下没考过的节点压暗：演示数据里 411 个概念才测过 10 个，
-  // 不压暗的话「已测的 10 个」淹没在一片同色里，看不出重点是哪儿
-  const masteryFade = d => (colorMode.value === 'mastery' && !masteryOf(d.name)) ? 0.6 : 1
+  svg.selectAll('circle.node')
+      .attr('fill', nodeFill)
+      // 测过的节点外圈带掌握度色：不进「掌握度」模式也能一眼看到「这几个是考过的」
+      .attr('stroke', d => { const m = masteryOf(d.name); return m ? masteryColorOf(m.level) : '#fff' })
+      .attr('stroke-width', d => (masteryOf(d.name) ? 3 : 2))
+      .style('opacity', nodeOpacity)
+      .style('pointer-events', d => (isNodeVisible(d) ? 'auto' : 'none'))
 
-/** 缺口模式只让「孤立/单线」的节点保持正常亮度，连接充分的节点压暗 */
-const gapFade = d => (colorMode.value !== 'gap' || (d.degree || 0) <= 2) ? 1 : 0.35
-
-/** 当前节点是否该有标签：缺口模式下低度数节点即使低于配额也要标出来（那才是要看的） */
-function labelEligible(d) {
-  // 缺口模式不给低度数节点加标签：200 个「单线概念」全标出来会把画布铺满小字。
-  // 颜色已经能看出哪块是缺口，点开抽屉再说它叫什么、只连了谁。
-  return isNodeVisible(d) && isLabelNode(d)
-}
-  // 聚焦某个主题时，簇外的点压到 0.12、标签直接隐藏
-  const focusFade = d => (focusedTopic.value == null || clusterOf(d) === focusedTopic.value) ? 1 : 0.12
-
-  nodeSel
-      .style('opacity', d => isNodeVisible(d) ? masteryFade(d) * gapFade(d) * focusFade(d) : 0.08)
-      .style('pointer-events', d => isNodeVisible(d) ? 'auto' : 'none')
   // 标签去重叠：按度数从高到低依次摆放，与已摆下的标签框相交就这一次不画。
-  // 只靠「度数阈值」管不住大簇中心那几十个名字互相压字，去重叠之后读起来是「每个字都完整」。
+  // 只靠「度数阈值」管不住大簇中心那几十个名字互相压字。
+  // 缺口模式也不给低度数节点加标签：200 个单线概念全标出来会把画布铺满小字，
+  // 颜色已经能看出缺口在哪，点开抽屉再说它叫什么、只连了谁。
   const candidates = []
-  labelSel.each(function (d) { candidates.push({ el: this, d }) })
+  svg.selectAll('text.nl').each(function (d) { candidates.push({ el: this, d }) })
   candidates.sort((a, b) => (b.d.degree || 0) - (a.d.degree || 0))
   const taken = []
   for (const c of candidates) {
     const d = c.d
     let opacity = 0
-    if (labelEligible(d) && focusFade(d) === 1) {
+    // 聚光灯里所有节点都要有名字：这一档的作用就是「只看这几个」，还不标名字等于没看
+    const spotLabel = spotlightTier.value > 0 && inSpotlight(d)
+    if (isNodeVisible(d) && (isLabelNode(d) || spotLabel) && focusFade(d) === 1 && hoverFade(d) === 1 && inSpotlight(d)) {
       opacity = Math.min(masteryFade(d), gapFade(d)) < 1 ? 0.45 : 1
     }
     if (opacity > 0) {
@@ -611,40 +901,42 @@ function labelEligible(d) {
     }
     c.el.style.opacity = opacity
   }
-  linkSel.style('opacity', d => {
-    const visible = isNodeVisible(d.source) && isNodeVisible(d.target)
-    if (!visible) return 0.03
-    const inFocus = focusFade(d.source) === 1 && focusFade(d.target) === 1
-    return (d.cross ? 0.18 : 0.55) * (inFocus ? 1 : 0.1)
-  })
-}
 
-/** 悬停高亮：该节点及其邻居保持高亮，其余降透明度 */
-function highlightNeighbors(d) {
-  const svg = d3.select(svgRef.value)
-
-  // 邻居集合（d3 把 link 的 source/target 替换成了节点对象，直接可用）
-  const neighborIds = new Set([d.id])
-  svg.selectAll('g > line').each(function (l) {
-    if (l.source.id === d.id) neighborIds.add(l.target.id)
-    if (l.target.id === d.id) neighborIds.add(l.source.id)
-  })
-
-  svg.selectAll('circle')
-      .style('opacity', n => neighborIds.has(n.id) && isNodeVisible(n) ? 1 : 0.12)
-  svg.selectAll('text')
-      .style('opacity', n => neighborIds.has(n.id) && isNodeVisible(n) ? 1 : 0)
+  const linkOpacity = l => {
+    if (!isNodeVisible(l.source) || !isNodeVisible(l.target)) return 0.03
+    const inFocus = focusFade(l.source) === 1 && focusFade(l.target) === 1
+    return linkBaseOpacity(l) * (inFocus ? 1 : 0.1) * hoverLinkFade(l) * linkSpotFade(l)
+  }
   svg.selectAll('g > line')
-      .style('opacity', l => {
-        const touched = l.source.id === d.id || l.target.id === d.id
-        const visible = isNodeVisible(l.source) && isNodeVisible(l.target)
-        return touched && visible ? 1 : 0.04
-      })
+      .attr('stroke', l => (isSelectedLink(l) ? '#e8590c' : linkBaseColor(l)))
+      .attr('stroke-width', l => (isSelectedLink(l) ? 3 : (l.cross ? 1 : 1.2)))
+      .attr('stroke-opacity', linkOpacity)
+      // 线被压暗时把箭头摘掉：SVG marker 不继承 stroke-opacity，留着就是「一排浮空的箭头」
+      .attr('marker-end', l => (arrowed(l) && linkOpacity(l) >= 0.12 ? 'url(#arrow-head)' : null))
 }
 
-/** 取消悬停：恢复到"仅按标签过滤"的状态 */
+/** 旧名字保留为别名：调用点有十几处，逐个改容易漏 */
+function applyLabelFilter() { applyVisualState() }
+function applyNodeColors() { applyVisualState() }
+
+/** 悬停高亮：只记录悬停目标与邻居，样式交给统一出口 */
+function highlightNeighbors(d) {
+  if (!svgRef.value) return
+  hoverId = d.id
+  hoverNeighbors = new Set([d.id])
+  // d3 把 link 的 source/target 替换成了节点对象，直接可用
+  d3.select(svgRef.value).selectAll('g > line').each(function (l) {
+    if (l.source.id === d.id) hoverNeighbors.add(l.target.id)
+    if (l.target.id === d.id) hoverNeighbors.add(l.source.id)
+  })
+  applyVisualState()
+}
+
+/** 取消悬停 */
 function clearHighlight() {
-  applyLabelFilter()
+  hoverId = null
+  hoverNeighbors = null
+  applyVisualState()
 }
 
 /** 最小度数变了：按新集合重画，已有位置保留，不会整张图跳走 */
@@ -701,6 +993,11 @@ onUnmounted(() => {
 async function loadOverview() {
   loading.value = true
   errorMsg.value = ''
+  // 重新拉全图 = 换了一整套数据，聚光灯的节点集合已经没意义了
+  spotlightTier.value = 0
+  spotlightName.value = ''
+  spotlightSet = null
+  spotlightSize.value = 0
   try {
     const data = await getOverview(300)
     // 节点过多时后端只返回关联度最高的一批，这里明说一句，避免用户以为图谱漏了东西
@@ -844,6 +1141,9 @@ function observeCanvasResize() {
 // 画布上的数据：下钻时只做增量合并，不整张替换
 let graphNodes = []
 let graphLinks = []
+/** id → 概念名：graphLinks 上的 source/target 仍是 id（forceLink 只改它自己的拷贝），
+ *  聚光灯按名字找邻居，必须先把 id 翻回来，否则永远查出 0 个邻居 */
+let idToName = new Map()
 // 当前缩放状态：合并后保持视角，显示全图时重置
 let graphTransform = null
 // 画布上已有的节点数（模板里要禁用「显示全图」，所以需要响应式）
@@ -1129,22 +1429,25 @@ function drawGraph({ resetView = false } = {}) {
   const keep = new Set(nodes.map(n => n.id))
   const clustered = clusterLayout.value && !!topicAssignments
   const nameById = new Map(nodes.map(n => [n.id, n.name]))
+  idToName = nameById
   // forceLink 会把 source/target 换成节点对象，所以连线每次重画都用新拷贝
   const links = graphLinks
       .filter(e => keep.has(linkEndId(e.source)) && keep.has(linkEndId(e.target)))
       .map(e => {
         const link = { ...e }
-        // 跨簇的边在分区模式下压到 0.05：它们本来就是「桥」，说明簇间有联系就够了，
-        // 全都画成实线会让整张图重新变回毛线团；悬停时仍会亮起
-        if (clustered) {
-          const sn = nameById.get(linkEndId(link.source))
-          const tn = nameById.get(linkEndId(link.target))
-          link.cross = topicOfName(sn) !== topicOfName(tn)
-        }
+        // 跨簇的边压到 0.18：它们本来就是「桥」，说明簇间有联系就够了，
+        // 全都画成实线会让整张图重新变回毛线团；悬停时仍会亮起。
+        // 不管当前是不是分区布局都算一次——否则从分区切回自由布局后，cross 是上一轮
+        // 留下的旧值，线的深浅与「是不是桥」就对不上了
+        const sn = nameById.get(linkEndId(link.source))
+        const tn = nameById.get(linkEndId(link.target))
+        link.cross = topicOfName(sn) !== topicOfName(tn)
         return link
       })
   nodeCount.value = nodes.length
   drawnNodes = nodes
+  // 走廊与聚光灯都按这一批节点算，换了一批就要让 computed 失效
+  graphVersion.value++
 
   const svg = d3.select(el)
 
@@ -1217,12 +1520,14 @@ function drawGraph({ resetView = false } = {}) {
   }
 
   // ---------- 画连线 ----------
+  ensureArrowDefs(d3.select(el))
   const link = container.append('g')
       .selectAll('line')
       .data(links)
       .join('line')
-      // 簇内边 0.36、跨簇边 0.12：跨簇边是「桥」，说明簇之间有联系就够了，
-      // 全画实线画面会重新变成毛线团；悬停时这两档都会被 highlightNeighbors 提到 0.9
+      // 颜色与透明度交给 applyVisualState 统一给：这里只管「有方向的关系画箭头」。
+      // RELATED_TO 是对称的，加箭头等于替读者编一个方向出来，所以只有另外四种带箭头
+      .attr('marker-end', l => (arrowed(l) ? 'url(#arrow-head)' : null))
       .attr('stroke', l => l.cross ? '#b9c4d0' : '#6f7f90')
       .attr('stroke-opacity', l => l.cross ? 0.18 : 0.55)
       .attr('stroke-width', 1.2)
@@ -1237,6 +1542,8 @@ function drawGraph({ resetView = false } = {}) {
       .selectAll('circle')
       .data(nodes)
       .join('circle')
+      // 打 class：画布里还有簇名药丸的 cl-dot 也是 circle，统一视觉出口时不能一起刷
+      .attr('class', 'node')
       .attr('r', nodeRadius)
       .attr('fill', nodeFill)
       .attr('stroke', '#fff')
@@ -1283,7 +1590,8 @@ function drawGraph({ resetView = false } = {}) {
   const syncPositions = () => {
     link
         .attr('x1', d => d.source.x).attr('y1', d => d.source.y)
-        .attr('x2', d => d.target.x).attr('y2', d => d.target.y)
+        // 收在目标节点的圆边上：箭头画在圆心会被后画的节点圆盖掉，等于没画
+        .attr('x2', d => linkEndPoint(d).x).attr('y2', d => linkEndPoint(d).y)
     node.attr('cx', d => d.x).attr('cy', d => d.y)
     label.attr('x', d => d.x).attr('y', d => d.y)
   }
@@ -1386,13 +1694,18 @@ function normalizeLayout(padding = 36) {
  * 分区布局把节点铺满整个画布，固定 k=1 时边缘的簇会被工具条和视口切掉，
  * 所以分区模式默认走「适配」，用户想还原 1:1 再点「复位」。
  */
-function fitGraph(padding = 56) {
-  if (!zoomTarget || !zoomBehavior || !svgRef.value || !drawnNodes.length) return
+/**
+ * 把一批节点装进视口：主题聚光灯用它把一簇放大到满屏，而不是让 133 个点散在四周。
+ * minK 是缩放下限——缩放改的是相机，字会跟着变小；压到 0.5 时 12px 的标签只剩 6px，
+ * 等于「放大了一簇、丢掉了所有名字」，所以宁可让边缘被裁掉，也要保住可读性。
+ */
+function fitNodeSet(nodes, padding = 56, minK = 0.2) {
+  if (!zoomTarget || !zoomBehavior || !svgRef.value || !nodes.length) return
   const el = svgRef.value
   const w = el.clientWidth
   const h = el.clientHeight
-  const xs = drawnNodes.map(n => n.x).filter(v => v != null)
-  const ys = drawnNodes.map(n => n.y).filter(v => v != null)
+  const xs = nodes.map(n => n.x).filter(v => v != null)
+  const ys = nodes.map(n => n.y).filter(v => v != null)
   if (!xs.length || !ys.length) return
   const minX = Math.min(...xs)
   const maxX = Math.max(...xs)
@@ -1400,12 +1713,17 @@ function fitGraph(padding = 56) {
   const maxY = Math.max(...ys)
   const dx = Math.max(maxX - minX, 1)
   const dy = Math.max(maxY - minY, 1)
-  const k = Math.max(0.2, Math.min(1.05, Math.min((w - padding * 2) / dx, (h - padding * 2) / dy)))
+  const k = Math.max(minK, Math.min(1.05, Math.min((w - padding * 2) / dx, (h - padding * 2) / dy)))
   const transform = d3.zoomIdentity
       .translate(w / 2 - (k * (minX + maxX)) / 2, h / 2 - (k * (minY + maxY)) / 2)
       .scale(k)
   graphTransform = transform
   zoomTarget.transition().duration(260).call(zoomBehavior.transform, transform)
+}
+
+function fitGraph(padding = 56) {
+  if (!drawnNodes.length) return
+  fitNodeSet(drawnNodes, padding)
 }
 
 /** 节点半径：度数越大画得越大 */
@@ -1420,6 +1738,61 @@ let settled = false
 
 function nodeRadius(d) {
   return (6 + Math.min(d.degree || 0, 10) * 1.5) * layoutScale
+}
+
+/** 有方向的四种关系才画箭头：RELATED_TO 是对称的，加箭头等于替读者编一个方向出来 */
+const TYPED_RELATIONS = new Set(['DEPENDS_ON', 'IS_A', 'USED_IN', 'CREATED_BY'])
+function arrowed(l) {
+  return TYPED_RELATIONS.has(l.relation)
+}
+
+/**
+ * 箭头定义。fill 用 context-stroke：连线被选中变橙、跨簇变浅灰时箭头跟着变，
+ * 不用为每种颜色各建一个 marker（Chromium 支持，答辩用的是同一个内核）
+ */
+function ensureArrowDefs(svg) {
+  if (!svg.select('defs.arrow-defs').empty()) return
+  svg.append('defs').attr('class', 'arrow-defs').append('marker')
+      .attr('id', 'arrow-head')
+      .attr('viewBox', '0 -5 10 10')
+      .attr('refX', 9).attr('refY', 0)
+      .attr('markerUnits', 'userSpaceOnUse')
+      .attr('markerWidth', 7).attr('markerHeight', 7)
+      .attr('orient', 'auto')
+      .append('path')
+      .attr('d', 'M0,-4L9,0L0,4')
+      .attr('fill', 'context-stroke')
+}
+
+/** 连线收在目标节点圆边上：箭头若画在圆心会被后画的节点圆盖住，等于没画 */
+function linkEndPoint(l) {
+  const dx = l.target.x - l.source.x
+  const dy = l.target.y - l.source.y
+  const dist = Math.hypot(dx, dy) || 1
+  const pad = arrowed(l) ? nodeRadius(l.target) + 2 : 0
+  return { x: l.target.x - (dx / dist) * pad, y: l.target.y - (dy / dist) * pad }
+}
+
+/**
+ * 把节点对象上的坐标一次性写进 DOM（不经过 tick）。
+ * 纵列排布是「人工指定坐标」，仿真一跑 normalizeLayout 就会把它们重新压回一团，
+ * 所以那条路径必须停仿真、自己刷这一遍。
+ */
+function applyPositionsNow() {
+  if (!svgRef.value) return
+  const svg = d3.select(svgRef.value)
+  svg.selectAll('circle.node')
+      .attr('cx', d => d.x)
+      .attr('cy', d => d.y)
+      .attr('r', nodeRadius)
+  svg.selectAll('text.nl')
+      .attr('x', d => d.x)
+      .attr('y', d => d.y)
+  svg.selectAll('g > line')
+      .attr('x1', d => d.source.x)
+      .attr('y1', d => d.source.y)
+      .attr('x2', d => linkEndPoint(d).x)
+      .attr('y2', d => linkEndPoint(d).y)
 }
 
 /** 拖拽行为 */
@@ -1515,6 +1888,31 @@ function dragBehavior() {
       <svg ref="svgRef" class="canvas"></svg>
       <div v-if="loading" class="canvas-loading">加载中...</div>
 
+      <!-- 聚光灯状态条：现在在看哪一档、光里有多少个节点、一键退出 -->
+      <div v-if="spotlightTier > 0" class="spot-bar">
+        <span class="spot-tag">
+          {{ spotlightTier === 1 ? '本主题' : spotlightTier === 2 ? '纵列' : '单节点' }}
+        </span>
+        <b>{{ spotlightName }}</b>
+        <span class="spot-meta">光里 {{ spotlightCount }} 个节点</span>
+        <button class="mini-btn" @click="clearSpotlight">退出聚光灯</button>
+      </div>
+
+      <!-- 优先级走廊：不知道从哪开始时，先按这张表走，而不是在图里乱点 -->
+      <aside v-if="!selectedNode && !selectedEdge && priorityQueue.length" class="rail">
+        <h4>优先级走廊</h4>
+        <p class="rail-hint">薄弱 → 待巩固 → 未测 · 同档比桥接数</p>
+        <button v-for="(r, i) in priorityQueue" :key="r.name" class="rail-row" @click="pickPriority(r)">
+          <span class="rail-rank">{{ i + 1 }}</span>
+          <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
+          <span class="rail-name">{{ r.name }}</span>
+          <span class="rail-meta">
+            {{ r.total ? Math.round((r.rate || 0) * 100) + '%' : (r.cross ? r.cross + ' 桥' : r.degree + ' 度') }}
+          </span>
+        </button>
+        <p class="rail-foot">点一行 → 纵列聚光灯 + 详情，可直接「考它」</p>
+      </aside>
+
       <!-- 缩放控制：演示时不用滚轮也能放大到某个节点 -->
       <div class="zoom-ctl">
         <button title="放大" @click="zoomBy(1.35)">＋</button>
@@ -1536,6 +1934,8 @@ function dragBehavior() {
           <button class="btn primary sm" @click="askAbout(selectedNode.name)">问它</button>
           <button class="btn sm" @click="practiceConcept(selectedNode.name)">考它</button>
           <button class="btn sm" @click="orderReview(selectedNode.name)">按顺序复习</button>
+          <button class="btn sm" title="只看它所在的这一簇" @click="spotlightTopic(clusterOf(selectedNode), clusterNameOf(selectedNode))">本主题</button>
+          <button class="btn sm" title="只看它和一跳邻居" @click="spotlightAround(selectedNode.name, 3)">单节点</button>
           <button class="btn sm" title="在概念页看它的依赖顺序与出处" @click="openConceptPage(selectedNode.name)">概念页</button>
         </div>
 
@@ -2104,4 +2504,70 @@ function dragBehavior() {
   background-position: right 8px center;
 }
 .mini-select:hover { border-color: var(--color-primary); }
-.mini-select:disabled { opacity: .5; cursor: not-allowed; }</style>
+.mini-select:disabled { opacity: .5; cursor: not-allowed; }/* ---------- 聚光灯状态条 ---------- */
+.spot-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #e2e6ea;
+  border-radius: 18px;
+  box-shadow: 0 2px 10px rgba(20, 40, 70, 0.08);
+  font-size: 12px;
+  color: #3a4654;
+  white-space: nowrap;
+}
+.spot-bar b { font-size: 13px; color: #1f2d3d; }
+.spot-tag {
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: #eef4ff;
+  color: #2b6cb0;
+  font-weight: 600;
+}
+.spot-meta { color: #7a8794; }
+
+/* ---------- 优先级走廊（左侧） ---------- */
+.rail {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 5;
+  width: 208px;
+  max-height: calc(100% - 90px);
+  overflow-y: auto;
+  padding: 10px 10px 8px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #e2e6ea;
+  border-radius: 10px;
+  box-shadow: 0 2px 10px rgba(20, 40, 70, 0.08);
+}
+.rail h4 { margin: 0 0 2px; font-size: 13px; color: #1f2d3d; }
+.rail-hint { margin: 0 0 8px; font-size: 11px; color: #8a96a3; line-height: 1.5; }
+.rail-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+  color: #3a4654;
+}
+.rail-row:hover { background: #f2f6fb; }
+.rail-rank { width: 14px; color: #9aa4af; font-variant-numeric: tabular-nums; }
+.rail-row .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; border: 1px solid rgba(0, 0, 0, 0.06); }
+.rail-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-meta { color: #8a96a3; font-size: 11px; font-variant-numeric: tabular-nums; }
+.rail-foot { margin: 8px 0 0; font-size: 11px; color: #9aa4af; line-height: 1.5; }
+</style>
