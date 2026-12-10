@@ -637,6 +637,21 @@ const spotlightSize = ref(0)
 /** 允许保持亮度的节点名；null = 全部正常 */
 let spotlightSet = null
 
+/**
+ * 纵列面板：画布只排「一层」，更深的层不折叠、也不铺到画布上，
+ * 而是单独列在右侧面板里（可点、可换排序）——折叠会让人以为「下面没有了」，
+ * 铺在画布上又会把「一次走一步」变回「一次看一整片」。
+ */
+const columnState = ref(null)
+const panelSort = ref('degree')
+const PANEL_SORTS = [
+  { key: 'degree', label: '度数' },
+  { key: 'name', label: '名字' },
+  { key: 'mastery', label: '掌握度' }
+]
+/** 走廊里「本会话看过」的条目：走一步它自己沉下去，下一步自然浮上来 */
+const railVisited = ref(new Set())
+
 function inSpotlight(d) { return spotlightSet == null || spotlightSet.has(d.name) }
 function spotlightFade(d) { return inSpotlight(d) ? 1 : 0.04 }
 
@@ -663,6 +678,7 @@ function clearSpotlight() {
   spotlightName.value = ''
   spotlightSet = null
   spotlightSize.value = 0
+  columnState.value = null
   unfreezeAll()
   // 聚光灯放开过的度数过滤要还原，否则退出后凭空多出两百多个节点
   // （和缺口模式那个 P-04 是同一个坑：临时改过过滤就得负责改回来）
@@ -679,11 +695,17 @@ function clearSpotlight() {
 function typedAdjacency() {
   const out = new Map()
   const inc = new Map()
-  const nm = v => (v && typeof v === 'object' ? v.name : (idToName.get(v) ?? String(v)))
+  // 端点可能解析不出名字：概览只返回度数最高的 300 个节点，指向「没画出来的概念」的边
+  // 其 source/target 还是 Neo4j 的 elementId。这类边直接跳过，否则两跳列表里会冒出 UUID
+  const nm = v => {
+    if (v && typeof v === 'object') return v.name || null
+    return idToName.get(v) ?? null
+  }
   for (const l of graphLinks) {
     if (!TYPED_RELATIONS.has(l.relation)) continue
     const s = nm(l.source)
     const t = nm(l.target)
+    if (!s || !t) continue
     if (!out.has(s)) out.set(s, new Set())
     out.get(s).add(t)
     if (!inc.has(t)) inc.set(t, new Set())
@@ -740,6 +762,9 @@ async function spotlightTopic(id, name) {
 /**
  * 档 2/3：目标 + 前置（沿 out 出边）在上、后继（沿 inc 入边）在下，竖排成一条「纵列」。
  * 档 3 只留一跳邻居，用来看「这一个点到底连着谁」。
+ *
+ * 档 2 刻意只把「直接一层」排到画布上（每侧最多 5 个），两跳及超出的部分进右侧面板：
+ * 画布表达「这一步」，面板表达「再往下还有多深」，两者不挤在同一张图上。
  */
 function spotlightAround(name, tier = 2) {
   const self = graphNodes.find(n => n.name === name)
@@ -748,9 +773,28 @@ function spotlightAround(name, tier = 2) {
     return
   }
   const { out, inc } = typedAdjacency()
-  const up = tier === 2 ? walkLevels(name, out, 2) : []
-  const down = tier === 2 ? walkLevels(name, inc, 2) : []
-  const names = new Set([name, ...up.flat(), ...down.flat()])
+  const CAP = 5
+  let up = []
+  let down = []
+  let farUp = []
+  let farDown = []
+  if (tier === 2) {
+    const upRows = walkLevels(name, out, 2)
+    const downRows = walkLevels(name, inc, 2)
+    const up1 = upRows[0] || []
+    const up2 = (upRows[1] || []).filter(n => !up1.includes(n))
+    const upAll = [...up1, ...up2]
+    // 两个方向都有边的概念（如 MCP 与 Harness 同时有 USED_IN / DEPENDS_ON）只放上游，
+    // 否则同一个名字会在「更远的上游」「更远的下游」各出现一次
+    const down1 = (downRows[0] || []).filter(n => !upAll.includes(n))
+    const down2 = (downRows[1] || []).filter(n => !upAll.includes(n) && !down1.includes(n))
+    up = up1.slice(0, CAP)
+    down = down1.slice(0, CAP)
+    // 超出 5 个的「这一层剩余」与「第二层」都进面板，不丢信息也不堵画布
+    farUp = [...up1.slice(CAP), ...up2]
+    farDown = [...down1.slice(CAP), ...down2]
+  }
+  const names = new Set([name, ...up, ...down])
   if (tier === 3) {
     for (const nb of out.get(name) || []) names.add(nb)
     for (const nb of inc.get(name) || []) names.add(nb)
@@ -768,7 +812,10 @@ function spotlightAround(name, tier = 2) {
   spotlightName.value = name
   spotlightSet = names
   spotlightSize.value = names.size
-  if (tier === 2 && (up.length || down.length)) nextTick(() => arrangeColumn(name, up, down))
+  columnState.value = tier === 2
+    ? { name, up, down, farUp, farDown }
+    : null
+  if (tier === 2 && (up.length || down.length)) nextTick(() => arrangeColumn(name, [up], [down]))
   applyVisualState()
   // 档 3 只剩目标与一跳邻居，视口不拉近的话画面大半是空的
   if (tier === 3) nextTick(() => fitNodeSet(graphNodes.filter(n => names.has(n.name)), 90, 0.9))
@@ -810,10 +857,15 @@ function arrangeColumn(name, up, down) {
         const count = staggered ? Math.ceil((sorted.length - lane) / lanes) : sorted.length
         const x = cx + (idx - (count - 1) / 2) * spacing
         const yy = y + lane * laneGap
-        node.fx = x
-        node.fy = yy
-        node.x = x
-        node.y = yy
+        // 这里算出来的是「屏幕」坐标：打开抽屉时画布变窄，ResizeObserver 会把相机往左平一半，
+        // 直接把屏幕坐标当图坐标用，整列会贴到画布左缘（实测偏 -340px）
+        const t = d3.zoomTransform(svgRef.value)
+        const gx = (x - t.x) / t.k
+        const gy = (yy - t.y) / t.k
+        node.fx = gx
+        node.fy = gy
+        node.x = gx
+        node.y = gy
       })
     })
   }
@@ -878,6 +930,8 @@ const priorityQueue = computed(() => {
       })
       .filter(r => r.level !== 'MASTERED')
       .sort((a, b) => rankOf(a.level) - rankOf(b.level)
+          // 本会话看过的沉到同档末尾：走一步，下一步自己浮上来
+          || (railVisited.value.has(a.name) ? 1 : 0) - (railVisited.value.has(b.name) ? 1 : 0)
           || b.cross - a.cross
           || b.degree - a.degree
           || a.name.localeCompare(b.name, 'zh'))
@@ -892,6 +946,43 @@ async function pickPriority(row) {
   if (node) await selectNode(node)
   await nextTick()
   spotlightAround(row.name, 2)
+  markRailVisited(row.name)
+}
+
+/** 画布上走过一条，就把它在走廊里沉下去：下一步自然浮上来 */
+function markRailVisited(name) {
+  if (!name || railVisited.value.has(name)) return
+  const next = new Set(railVisited.value)
+  next.add(name)
+  railVisited.value = next
+}
+
+/** 面板里「更远的结构」按所选口径排序：度数 / 名字 / 掌握度 */
+function sortPanel(list) {
+  const rank = n => {
+    const lv = masteryOf(n)?.level || 'UNTESTED'
+    return lv === 'WEAK' ? 0 : lv === 'SHAKY' ? 1 : lv === 'PROBING' ? 2 : lv === 'UNTESTED' ? 3 : 4
+  }
+  const deg = n => degreeOf(n) || 0
+  const arr = [...list]
+  if (panelSort.value === 'name') return arr.sort((a, b) => a.localeCompare(b, 'zh'))
+  if (panelSort.value === 'mastery') {
+    return arr.sort((a, b) => rank(a) - rank(b) || deg(b) - deg(a) || a.localeCompare(b, 'zh'))
+  }
+  return arr.sort((a, b) => deg(b) - deg(a) || a.localeCompare(b, 'zh'))
+}
+
+/** 面板里点一个更远的概念：以它为中心重排，并把上一个目标记进走廊的「已看」 */
+async function focusFromPanel(name) {
+  const node = drawnNodes.find(n => n.name === name)
+  if (!node) {
+    ui.toast('这个节点当前不在画布上，先点「显示全图」再试', 'warning')
+    return
+  }
+  markRailVisited(spotlightName.value)
+  await selectNode(node)
+  await nextTick()
+  spotlightAround(name, 2)
 }
 
 /** 聚光灯切换到另一条时，把走廊里对应的行滚进可视区（走廊现在常驻，方便连续切换） */
@@ -902,6 +993,12 @@ watch(spotlightName, async () => {
 })
 /** 光里有多少个节点：状态条上给一个具体数字，避免「压暗了但还是满屏」的错觉 */
 const spotlightCount = computed(() => (spotlightTier.value > 0 ? spotlightSize.value : nodeCount.value))
+/** 面板里「更远的结构」有多少个（状态条上说明它不是丢了，而是挪到右侧了） */
+const farCount = computed(() => {
+  const c = columnState.value
+  if (!c) return 0
+  return (c.farUp?.length || 0) + (c.farDown?.length || 0)
+})
 
 /** 簇名（给「本主题」按钮做提示文本；未归类时退回节点名） */
 function clusterNameOf(d) {
@@ -1224,10 +1321,10 @@ function observeCanvasResize() {
     // 已经停稳时绝不能在这里 alpha 重启 —— 右侧抽屉一开，<svg> 会窄掉约 250px，
     // 重启仿真等于整张图重新漂一遍，聚光灯里刚排好的纵列也会被打散。
     // 还在收敛（首屏 / 换过滤重布局）时也不重启：力已经改成新中心，下一帧自然生效。
-    if (simulation.alpha() <= 0.02 && (dw || dh) && zoomTarget && zoomBehavior) {
-      // 只平移相机：让画面仍然居中，节点坐标一个都不动
-      zoomTarget.call(zoomBehavior.translateBy, dw / 2, dh / 2)
-    }
+    //
+    // 也不在这里平移相机：抽屉开合会把相机平移画布宽度的一半（-340px），而聚光灯纵列
+    // 是按「当前相机」算坐标再排的，平移发生在它之后，整列就被推到画布左缘。
+    // 画布变窄时宁可让右侧内容被裁掉一半，也不要让坐标和相机打架。
   })
   resizeObserver.observe(el)
 }
@@ -1704,7 +1801,10 @@ function drawGraph({ resetView = false } = {}) {
     settled = true
     // 先把点等比压回画布（字号不变），再同步 DOM、画凸包、按最终位置重算标签。
     // 漏掉 syncPositions 的症状：节点还停在画布外、凸包已经在画布里
-    normalizeLayout()
+    // 纵列已经把坐标算好（fx/fy 钉住），再做归一化会被整体缩放平移到画布左下角
+    const colNow = columnState.value
+    if (colNow) arrangeColumn(colNow.name, [colNow.up], [colNow.down])
+    else normalizeLayout()
     syncPositions()
     // 半径跟着压缩比缩，否则「点距小了、圈没小」会挤成一片
     node.attr('r', nodeRadius)
@@ -2016,6 +2116,7 @@ function dragBehavior() {
         </span>
         <b>{{ spotlightName }}</b>
         <span class="spot-meta">光里 {{ spotlightCount }} 个节点</span>
+        <span v-if="farCount" class="spot-meta">更远 {{ farCount }} 个在右侧</span>
         <button class="mini-btn" @click="clearSpotlight">退出聚光灯</button>
       </div>
 
@@ -2037,6 +2138,7 @@ function dragBehavior() {
           <span class="rail-rank">{{ i + 1 }}</span>
           <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
           <span class="rail-name">{{ r.name }}</span>
+          <span v-if="railVisited.has(r.name)" class="rail-done" title="本会话已经走过">✓</span>
           <span class="rail-meta">
             {{ r.total ? Math.round((r.rate || 0) * 100) + '%' : (r.cross ? r.cross + ' 桥' : r.degree + ' 度') }}
           </span>
@@ -2111,6 +2213,35 @@ function dragBehavior() {
           </template>
         </div>
 
+        <!-- 更远的结构：画布只排一层，两跳与「这一层多出来的」在这里单独排，可换排序 -->
+        <div v-if="columnState && (columnState.farUp.length || columnState.farDown.length)" class="far-block">
+          <div class="far-head">
+            <h4>更远的结构</h4>
+            <div class="far-sort">
+              <button
+                  v-for="opt in PANEL_SORTS"
+                  :key="opt.key"
+                  class="mini-btn"
+                  :class="{ on: panelSort === opt.key }"
+                  @click="panelSort = opt.key"
+              >{{ opt.label }}</button>
+            </div>
+          </div>
+          <p class="far-hint">画布只排直接一层（每侧前 5 个），更深的层在这里单独排 · 点任意一个，以它为中心重排</p>
+          <div v-if="columnState.farUp.length" class="far-sec">
+            <p class="far-title">更远的上游 · {{ columnState.farUp.length }} 个</p>
+            <div class="far-chips">
+              <button v-for="n in sortPanel(columnState.farUp)" :key="n" class="far-chip" @click="focusFromPanel(n)">{{ n }}</button>
+            </div>
+          </div>
+          <div v-if="columnState.farDown.length" class="far-sec">
+            <p class="far-title">更远的下游 · {{ columnState.farDown.length }} 个</p>
+            <div class="far-chips">
+              <button v-for="n in sortPanel(columnState.farDown)" :key="n" class="far-chip" @click="focusFromPanel(n)">{{ n }}</button>
+            </div>
+          </div>
+        </div>
+
         <!-- 宽面板：左边看关系、右边直接进原文，不用滚到底部找「出自笔记」 -->
         <div class="drawer-cols">
           <div class="col">
@@ -2147,6 +2278,7 @@ function dragBehavior() {
             </div>
           </div>
         </div>
+
         </template>
       </aside>
 
@@ -2735,6 +2867,34 @@ function dragBehavior() {
 .rail-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-meta { color: #8a96a3; font-size: 11px; font-variant-numeric: tabular-nums; }
 .rail-foot { margin: 8px 0 0; font-size: 11px; color: #9aa4af; line-height: 1.5; }
+/* 本会话走过的那一条：不隐藏，只沉到同档末尾并打勾 */
+.rail-done { margin-left: 4px; font-size: 11px; color: #2e9e5b; }
+
+/* ---------- 抽屉第三块：更远的结构（两跳不铺画布，在这里单独排） ---------- */
+.far-block { margin-top: 14px; padding-top: 10px; border-top: 1px dashed #e6ebf2; }
+.far-head { display: flex; align-items: center; gap: 10px; }
+.far-head h4 { margin: 0; font-size: 13px; color: #35404d; }
+.far-sort { display: flex; gap: 4px; margin-left: auto; }
+.far-sort .mini-btn { padding: 2px 8px; font-size: 11px; }
+.far-sort .mini-btn.on { background: #2f6fd0; border-color: #2f6fd0; color: #fff; }
+.far-hint { margin: 6px 0 10px; font-size: 11px; color: #9aa4af; line-height: 1.5; }
+.far-sec + .far-sec { margin-top: 10px; }
+.far-title { margin: 0 0 6px; font-size: 12px; color: #5a6673; }
+.far-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.far-chip {
+  max-width: 100%;
+  padding: 3px 9px;
+  font-size: 12px;
+  color: #2c3540;
+  background: #f4f7fb;
+  border: 1px solid #e2e9f2;
+  border-radius: 999px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.far-chip:hover { background: #e8f1ff; border-color: #c9dcf5; color: #1d4f9a; }
 
 /* ---------- 抽屉第二视图：就地读笔记 ---------- */
 .note-back {
