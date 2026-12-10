@@ -304,6 +304,9 @@ let simulation = null
 let resizeObserver = null
 /** zoom 行为与 svg 选择集：给右下角的「放大/缩小/复位」按钮复用，避免第二次 d3.select */
 let zoomBehavior = null
+// 画布尺寸的上一帧值：抽屉开关会让 <svg> 变窄/变宽，用它区分「窗口真的变了」和「自己人动了布局」
+let lastCanvasW = 0
+let lastCanvasH = 0
 let zoomTarget = null
 
 // 被隐藏的标签集合（点击图例切换）
@@ -836,14 +839,15 @@ function hoverFade(d) {
   if (hoverId == null || !hoverNeighbors) return 1
   return hoverNeighbors.has(d.id) ? 1 : 0.12
 }
-function hoverLinkFade(l) {
-  if (hoverId == null) return 1
-  return (l.source.id === hoverId || l.target.id === hoverId) ? 1 : 0.04
-}
 
 function nodeOpacity(d) {
   if (!isNodeVisible(d)) return 0.08
-  return masteryFade(d) * gapFade(d) * focusFade(d) * hoverFade(d) * spotlightFade(d)
+  const base = masteryFade(d) * gapFade(d) * focusFade(d) * spotlightFade(d)
+  if (hoverId == null || !hoverNeighbors) return base
+  // 悬停只「压暗」不「点亮」：和聚光灯叠加时取更暗的那一档。
+  // 原来是把 hoverFade 乘上去，鼠标一进一出背景会在 0.04 与 0.0048 之间跳，
+  // 观感就是「点了节点之后背景整个变了」。
+  return hoverNeighbors.has(d.id) ? base : Math.min(base, 0.12)
 }
 
 /** 连线两档默认态：簇内深、跨簇浅（跨簇边是「桥」，有联系就够了，全画实线会变毛线团） */
@@ -905,7 +909,10 @@ function applyVisualState() {
   const linkOpacity = l => {
     if (!isNodeVisible(l.source) || !isNodeVisible(l.target)) return 0.03
     const inFocus = focusFade(l.source) === 1 && focusFade(l.target) === 1
-    return linkBaseOpacity(l) * (inFocus ? 1 : 0.1) * hoverLinkFade(l) * linkSpotFade(l)
+    const base = linkBaseOpacity(l) * (inFocus ? 1 : 0.1) * linkSpotFade(l)
+    if (hoverId == null) return base
+    // 同节点：悬停只压暗，不把聚光灯已经压暗的线再乘一次
+    return (l.source.id === hoverId || l.target.id === hoverId) ? base : Math.min(base, 0.04)
   }
   svg.selectAll('g > line')
       .attr('stroke', l => (isSelectedLink(l) ? '#e8590c' : linkBaseColor(l)))
@@ -1129,11 +1136,21 @@ function observeCanvasResize() {
     const width = el.clientWidth
     const height = el.clientHeight
     if (!width || !height) return
+    const dw = width - lastCanvasW
+    const dh = height - lastCanvasH
+    lastCanvasW = width
+    lastCanvasH = height
     simulation
         .force('center', d3.forceCenter(width / 2, height / 2))
         .force('x', d3.forceX(width / 2).strength(0.05))
         .force('y', d3.forceY(height / 2).strength(0.05))
-    simulation.alpha(0.3).restart()
+    // 已经停稳时绝不能在这里 alpha 重启 —— 右侧抽屉一开，<svg> 会窄掉约 250px，
+    // 重启仿真等于整张图重新漂一遍，聚光灯里刚排好的纵列也会被打散。
+    // 还在收敛（首屏 / 换过滤重布局）时也不重启：力已经改成新中心，下一帧自然生效。
+    if (simulation.alpha() <= 0.02 && (dw || dh) && zoomTarget && zoomBehavior) {
+      // 只平移相机：让画面仍然居中，节点坐标一个都不动
+      zoomTarget.call(zoomBehavior.translateBy, dw / 2, dh / 2)
+    }
   })
   resizeObserver.observe(el)
 }
@@ -1418,6 +1435,8 @@ function drawGraph({ resetView = false } = {}) {
 
   const width = el.clientWidth
   const height = el.clientHeight
+  lastCanvasW = width
+  lastCanvasH = height
 
   // 重新渲染前先停掉旧的仿真并清空画布
   simulation?.stop()
@@ -1799,19 +1818,34 @@ function applyPositionsNow() {
 function dragBehavior() {
   return d3.drag()
       .on('start', (event, d) => {
-        if (!event.active) simulation.alphaTarget(0.3).restart()
-        d.fx = d.x
-        d.fy = d.y
+        // 只记录「点之前是不是被钉住的」，不动力、不重启仿真。
+        // 聚光灯纵列/主题分区会把 fx/fy 钉住，单纯点一下若照旧走 drag 的生命周期，
+        // 松手时会把 fx/fy 清成 null —— 被点的那颗节点当场飞出纵列，就是「点击后节点漂移」。
+        d.__pinnedFx = d.fx
+        d.__pinnedFy = d.fy
+        d.__moved = false
       })
       .on('drag', (event, d) => {
+        if (!d.__moved) {
+          d.__moved = true
+          // 真的开始拖了才让仿真跑：单纯点击绝不重启，否则整张图会重新抖一遍
+          if (!event.active) simulation.alphaTarget(0.3).restart()
+        }
         d.fx = event.x
         d.fy = event.y
       })
       .on('end', (event, d) => {
         if (!event.active) simulation.alphaTarget(0)
-        d.fx = null      // 松开后恢复自由，null 表示不再固定
-        d.fy = null
-        paintHulls()
+        if (d.__moved) {
+          d.fx = null      // 拖完松手：恢复自由，null 表示不再固定
+          d.fy = null
+          paintHulls()
+        } else {
+          // 单击：原样还回进入拖拽前的钉住状态（没钉过就是 null）
+          d.fx = d.__pinnedFx ?? null
+          d.fy = d.__pinnedFy ?? null
+        }
+        d.__moved = false
       })
 }
 </script>
