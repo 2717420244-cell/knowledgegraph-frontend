@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import * as d3 from 'd3'
 import ModalShell from '@/components/ModalShell.vue'
@@ -578,6 +578,7 @@ function focusFade(d) { return focusedTopic.value == null || clusterOf(d) === fo
  */
 const spotlightTier = ref(0)
 const spotlightName = ref('')
+const railRef = ref(null)
 /** 光里的节点数（Set 本身不是响应式，单独记一个数字给状态条用） */
 const spotlightSize = ref(0)
 /** 允许保持亮度的节点名；null = 全部正常 */
@@ -823,6 +824,12 @@ function pickPriority(row) {
   if (node) selectNode(node)
 }
 
+/** 聚光灯切换到另一条时，把走廊里对应的行滚进可视区（走廊现在常驻，方便连续切换） */
+watch(spotlightName, async () => {
+  await nextTick()
+  const row = railRef.value?.querySelector('.rail-row.on')
+  row?.scrollIntoView({ block: 'nearest' })
+})
 /** 光里有多少个节点：状态条上给一个具体数字，避免「压暗了但还是满屏」的错觉 */
 const spotlightCount = computed(() => (spotlightTier.value > 0 ? spotlightSize.value : nodeCount.value))
 
@@ -1933,10 +1940,20 @@ function dragBehavior() {
       </div>
 
       <!-- 优先级走廊：不知道从哪开始时，先按这张表走，而不是在图里乱点 -->
-      <aside v-if="!selectedNode && !selectedEdge && priorityQueue.length" class="rail">
+      <aside
+      v-if="(spotlightTier > 0 || (!selectedNode && !selectedEdge)) && priorityQueue.length"
+      ref="railRef"
+      class="rail"
+  >
         <h4>优先级走廊</h4>
         <p class="rail-hint">薄弱 → 待巩固 → 未测 · 同档比桥接数</p>
-        <button v-for="(r, i) in priorityQueue" :key="r.name" class="rail-row" @click="pickPriority(r)">
+        <button
+        v-for="(r, i) in priorityQueue"
+        :key="r.name"
+        class="rail-row"
+        :class="{ on: spotlightTier === 2 && r.name === spotlightName }"
+        @click="pickPriority(r)"
+    >
           <span class="rail-rank">{{ i + 1 }}</span>
           <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
           <span class="rail-name">{{ r.name }}</span>
@@ -1944,7 +1961,7 @@ function dragBehavior() {
             {{ r.total ? Math.round((r.rate || 0) * 100) + '%' : (r.cross ? r.cross + ' 桥' : r.degree + ' 度') }}
           </span>
         </button>
-        <p class="rail-foot">点一行 → 纵列聚光灯 + 详情，可直接「考它」</p>
+        <p class="rail-foot">点一行 → 换一条聚光灯，详情跟着换</p>
       </aside>
 
       <!-- 缩放控制：演示时不用滚轮也能放大到某个节点 -->
@@ -2599,6 +2616,12 @@ function dragBehavior() {
   color: #3a4654;
 }
 .rail-row:hover { background: #f2f6fb; }
+.rail-row.on {
+  background: #e8f1ff;
+  box-shadow: inset 3px 0 0 #2f6fd0;
+  color: #1b4b8f;
+  font-weight: 600;
+}
 .rail-rank { width: 14px; color: #9aa4af; font-variant-numeric: tabular-nums; }
 .rail-row .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; border: 1px solid rgba(0, 0, 0, 0.06); }
 .rail-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
