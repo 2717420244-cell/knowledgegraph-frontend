@@ -502,7 +502,8 @@ function orderReview(name) {
 }
 
 function practiceConcept(name) {
-  router.push(`/review?focus=${encodeURIComponent(name)}`)
+  // 严格单概念复习：只考这一个概念，素材不足就少出题，不拿邻居凑数
+  router.push({ path: '/review', query: { concept: name } })
 }
 
 /** 顶部提示：三种模式各说各的，缺口模式要顺带告诉用户「已临时显示全部节点」 */
@@ -2180,7 +2181,7 @@ function dragBehavior() {
         <!-- 三个出口：图谱只负责「发起动作」，答案和题目都落在各自页面里 -->
         <div class="drawer-quick">
           <button class="btn primary sm" @click="askAbout(selectedNode.name)">问它</button>
-          <button class="btn sm" @click="practiceConcept(selectedNode.name)">考它</button>
+          <button class="btn sm" @click="practiceConcept(selectedNode.name)">复习它</button>
           <button class="btn sm" @click="orderReview(selectedNode.name)">按顺序复习</button>
           <button class="btn sm" title="只看它所在的这一簇" @click="spotlightTopic(clusterOf(selectedNode), clusterNameOf(selectedNode))">本主题</button>
           <button class="btn sm" title="只看它和一跳邻居" @click="spotlightAround(selectedNode.name, 3)">单节点</button>

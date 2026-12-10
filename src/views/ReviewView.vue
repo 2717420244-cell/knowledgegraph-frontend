@@ -30,6 +30,8 @@ const plan = ref(null)
 const focusName = ref('')
 /** 顺序复习的目标概念（来自 ?target=），由后端按图中的前置关系排队 */
 const orderTarget = ref('')
+/** 严格单概念复习（来自 ?concept=）：这一轮只考它，题面与答案都落在它身上 */
+const strictConcept = ref('')
 
 const current = computed(() => questions.value[index.value] ?? null)
 const answered = computed(() => feedback.value !== null)
@@ -105,7 +107,7 @@ async function start(focus = focusName.value) {
   index.value = 0
   questions.value = []
   try {
-    const data = await getReviewSession(SESSION_SIZE, focusName.value || undefined, orderTarget.value || undefined)
+    const data = await getReviewSession(SESSION_SIZE, focusName.value || undefined, orderTarget.value || undefined, strictConcept.value || undefined)
     questions.value = data?.questions ?? []
     meta.value = {
       poolSize: data?.poolSize ?? 0,
@@ -128,6 +130,13 @@ async function focusOn(name) {
 }
 
 function clearFocus() {
+  start('')
+}
+
+/** 退出严格单概念复习，回到随机一轮 */
+function clearStrict() {
+  strictConcept.value = ''
+  router.replace('/review')
   start('')
 }
 
@@ -180,6 +189,14 @@ function goDashboard() {
 }
 
 onMounted(async () => {
+  // ?concept=概念名：严格单概念复习（题面来自含它的原句，答案永远是它）
+  // 与 ?target / ?focus 互斥——同时给时以 concept 为准
+  strictConcept.value = String(route.query.concept || '').trim()
+  if (strictConcept.value) {
+    await loadPlan()
+    await start()
+    return
+  }
   // ?target=概念名：按图谱的前置顺序出题（后端算顺序，前端只负责把名字传过去）
   orderTarget.value = String(route.query.target || '').trim()
   const queryFocus = orderTarget.value ? '' : String(route.query.focus || '').trim()
@@ -192,9 +209,15 @@ onMounted(async () => {
 <template>
   <div class="review-page">
     <div class="page-bar">
-      <h2>自测</h2>
-      <span class="sub">题目从你的图谱里出，答案就是笔记里记下的那条关系</span>
+      <h2>{{ strictConcept ? '复习「' + strictConcept + '」' : '自测' }}</h2>
+      <span class="sub">{{ strictConcept
+        ? '这一轮只考它：题面来自你笔记里含它的原句，答案永远是它自己'
+        : '题目从你的图谱里出，答案就是笔记里记下的那条关系' }}</span>
       <span class="spacer"></span>
+      <span v-if="strictConcept" class="focus-chip">
+        单概念复习
+        <button class="focus-clear" @click="clearStrict">退出</button>
+      </span>
       <span v-if="focusName" class="focus-chip">
         聚焦「{{ focusName }}」
         <button class="focus-clear" @click="clearFocus">取消</button>

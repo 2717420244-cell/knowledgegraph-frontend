@@ -78,6 +78,11 @@ function openConcept(name) {
   router.push(conceptPath(name))
 }
 
+/** 严格单概念复习：只考这一个概念（题面来自含它的原句，答案永远是它） */
+function reviewConcept(name) {
+  router.push({ path: '/review', query: { concept: name } })
+}
+
 function openNote(noteId) {
   router.push(`/notes/${noteId}`)
 }
@@ -124,6 +129,7 @@ watch(conceptName, load)
     <div class="page-bar">
       <button class="btn ghost" @click="router.push('/graph')">← 回到图谱</button>
       <button class="btn ghost" @click="router.push('/notes')">笔记列表</button>
+      <button class="btn" @click="reviewConcept(detail?.name || conceptName)">复习这个概念</button>
       <span class="spacer"></span>
       <span class="crumb">概念 / {{ detail?.name || conceptName }}</span>
     </div>

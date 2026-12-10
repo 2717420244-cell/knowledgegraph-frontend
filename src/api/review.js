@@ -8,11 +8,13 @@ import request from './request'
  * @param {number} size   题目数（1—30）
  * @param {string} [focus]  只考这个概念的可用关系；不足时服务端会放宽，并用 focusFallback 说明
  * @param {string} [target] 按图谱的「前置优先」顺序出题（目标概念排最后，越远的前置越靠前）
+ * @param {string} [concept] 严格单概念复习：题面与答案都落在它身上，素材不足就少出，不换概念
  */
-export const getReviewSession = (size = 10, focus = '', target = '') => {
+export const getReviewSession = (size = 10, focus = '', target = '', concept = '') => {
   const params = { size }
-  if (focus) params.focus = focus
-  if (target) params.target = target
+  if (concept) params.concept = concept
+  else if (target) params.target = target
+  else if (focus) params.focus = focus
   return request.get('/review/session', { params })
 }
 
