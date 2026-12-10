@@ -2128,7 +2128,7 @@ function dragBehavior() {
       class="rail"
   >
         <h4>优先级走廊</h4>
-        <p class="rail-hint">薄弱 → 待巩固 → 未测 · 同档比桥接数</p>
+        <p class="rail-hint">薄弱 → 待巩固 → 未测 · 没测的按 0% 计 · 同档比桥接数</p>
         <button
         v-for="(r, i) in priorityQueue"
         :key="r.name"
@@ -2141,7 +2141,7 @@ function dragBehavior() {
           <span class="rail-name">{{ r.name }}</span>
           <span v-if="railVisited.has(r.name)" class="rail-done" title="本会话已经走过">✓</span>
           <span class="rail-meta">
-            {{ r.total ? Math.round((r.rate || 0) * 100) + '%' : (r.cross ? r.cross + ' 桥' : r.degree + ' 度') }}
+            {{ Math.round((r.total ? r.rate || 0 : 0) * 100) }}%<template v-if="!r.total || r.total < 3">· {{ r.total ? r.total + ' 题' : (r.cross ? r.cross + ' 桥' : r.degree + ' 度') }}</template>
           </span>
         </button>
         <p class="rail-foot">点一行 → 换一条聚光灯，详情跟着换</p>
