@@ -16,9 +16,10 @@ import {
   mergeNode,
   exportGraph
 } from '@/api/graph'
-import { createNote, parseNote } from '@/api/notes'
+import { createNote, parseNote, getNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf, GAP_COLORS, gapColorOf } from '@/constants/colors'
 import { getReviewMastery } from '@/api/review'
+import { renderMarkdown } from '@/utils/markdown'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
@@ -30,6 +31,52 @@ const router = useRouter()
 function openConceptPage(name) {
   if (!name) return
   router.push(`/concepts/${encodeURIComponent(name)}`)
+}
+
+/** 笔记正文开头常重复一遍标题，就地阅读时去掉，否则一进来先看到两遍同名标题 */
+function stripLeadingTitle(content, title) {
+  const m = content.match(/^\s*#{1,2}\s+(.+?)\s*\n+/)
+  if (!m) return content
+  const heading = m[1].trim()
+  const pageTitle = (title || '').trim()
+  if (pageTitle && (heading === pageTitle || heading.startsWith(pageTitle))) return content.slice(m[0].length)
+  return content
+}
+
+/**
+ * 点「出自笔记」：把这篇笔记的正文拉进右侧面板就地读。
+ * 只发一次 GET /notes/{id}，不跳路由 —— 复习到一半点开原文，视线和聚光灯都不丢。
+ */
+async function openSourceNote(sn) {
+  if (!sn || !sn.noteId || drawerNoteLoading.value) return
+  drawerNoteLoading.value = true
+  try {
+    const note = await getNote(sn.noteId)
+    drawerNote.value = note || null
+  } catch (e) {
+    console.error('[graph] 读取笔记失败', e)
+    ui.toast('笔记正文加载失败，可点「阅读页打开」', 'error')
+  } finally {
+    drawerNoteLoading.value = false
+  }
+}
+
+/** 回到概念视图（面板不关，只是换回上一屏） */
+function backToConcept() {
+  drawerNote.value = null
+}
+
+/** 关闭抽屉：概念、笔记正文、悬停高亮一起清掉，聚光灯保持不变 */
+function closeDrawer() {
+  selectedNode.value = null
+  drawerNote.value = null
+  clearHighlight()
+}
+
+/** 笔记视图里的「阅读页打开」：需要看右侧小图 / 编辑时再跳整页 */
+function openNotePage(id) {
+  if (!id) return
+  router.push(`/notes/${id}`)
 }
 
 const svgRef = ref(null)
@@ -49,6 +96,10 @@ const loading = ref(false)
 const errorMsg = ref('')
 const graphNotice = ref('')
 const selectedNode = ref(null)
+/** 抽屉第二视图：点「出自笔记」后就地把正文铺在面板里（null = 回到概念视图） */
+const drawerNote = ref(null)
+const drawerNoteLoading = ref(false)
+const noteBodyHtml = computed(() => renderMarkdown(stripLeadingTitle(drawerNote.value?.content || '', drawerNote.value?.title || '')))
 
 // ==================== 人工纠错状态（#24）====================
 /** 当前选中的边：{ source, relation, target }，三要素即后端的边标识 */
@@ -218,6 +269,8 @@ async function selectNode(d) {
     return
   }
   clearEdgeSelection()
+  // 换节点时回到概念视图：否则会看到新概念的头衔配上一篇旧笔记的正文
+  drawerNote.value = null
   try {
     selectedNode.value = await getNodeDetail(d.name)
   } catch (e) {
@@ -715,7 +768,7 @@ function spotlightAround(name, tier = 2) {
   spotlightName.value = name
   spotlightSet = names
   spotlightSize.value = names.size
-  if (tier === 2 && (up.length || down.length)) arrangeColumn(name, up, down)
+  if (tier === 2 && (up.length || down.length)) nextTick(() => arrangeColumn(name, up, down))
   applyVisualState()
   // 档 3 只剩目标与一跳邻居，视口不拉近的话画面大半是空的
   if (tier === 3) nextTick(() => fitNodeSet(graphNodes.filter(n => names.has(n.name)), 90, 0.9))
@@ -726,27 +779,41 @@ function arrangeColumn(name, up, down) {
   const el = svgRef.value
   if (!el) return
   const box = el.getBoundingClientRect()
-  // 右侧详情抽屉占 ~330px，纵列要整列避开它：可用宽度 = 画布宽 - 抽屉 - 左右留白
-  const shell = el.closest('.canvas-wrap')?.getBoundingClientRect() || box
-  const avail = Math.max(340, shell.width - 440)
-  const cx = 60 + avail / 2
-  const cy = shell.height / 2
+  // 抽屉是 flex 子项，画布本身已经变窄（el.clientWidth 就是剩下的那块）；
+  // 只剩「走廊」是浮层，要从左边让开，否则第一层的名字会被它压住
+  const railEl = document.querySelector('.rail')
+  const insL = railEl ? Math.max(48, railEl.getBoundingClientRect().right - box.left + 16) : 48
+  // 右侧留出 110 给节点名（名字一律画在圆点右边，不留就会在抽屉边缘被截断）
+  const avail = Math.max(240, box.width - insL - 150)
+  const cx = insL + avail / 2
+  const cy = box.height / 2
   const rowH = 92
   const place = (rows, sign) => {
     rows.forEach((row, depth) => {
       const y = cy + sign * rowH * (depth + 1)
       // 同层按名字排序：同一份数据两次排出来必须一模一样，否则演示时「刚才那个在右边」说不出口
       const sorted = [...row].sort((a, b) => a.localeCompare(b, 'zh'))
-      // 行内间距按可用宽度收：一行 7 个点时 96px 会顶到抽屉上，把最右边的名字切掉
-      const spacing = Math.min(96, (avail - 90) / Math.max(1, sorted.length - 1))
+      // 抽屉占掉小半屏后画布只剩 ~760：一行 7 个点按单行排必然压字。
+      // 一行放几个，取决于「这一层最长的名字有多宽」（中文按 13px/字估），
+      // 只按节点数交错，会在长名字那层出现「文字压住下一个圆点」
+      const laneNeed = Math.max(...sorted.map(n => n.length * 13)) + 20
+      const perLane = Math.max(1, Math.floor(Math.max(220, avail - 40) / laneNeed))
+      const lanes = Math.max(1, Math.min(3, Math.ceil(sorted.length / perLane)))
+      const staggered = lanes > 1
+      const spacing = Math.min(112, (avail - 90) / Math.max(1, Math.ceil(sorted.length / lanes) - 1))
+      const laneGap = lanes >= 3 ? 34 : 44
       sorted.forEach((n, i) => {
         const node = graphNodes.find(x => x.name === n)
         if (!node) return
-        const x = cx + (i - (sorted.length - 1) / 2) * spacing
+        const lane = staggered ? i % lanes : 0
+        const idx = staggered ? Math.floor(i / lanes) : i
+        const count = staggered ? Math.ceil((sorted.length - lane) / lanes) : sorted.length
+        const x = cx + (idx - (count - 1) / 2) * spacing
+        const yy = y + lane * laneGap
         node.fx = x
-        node.fy = y
+        node.fy = yy
         node.x = x
-        node.y = y
+        node.y = yy
       })
     })
   }
@@ -818,10 +885,13 @@ const priorityQueue = computed(() => {
 })
 
 /** 走廊里点一行：进纵列聚光灯 + 打开抽屉（抽屉里能直接「考它」「按顺序复习」） */
-function pickPriority(row) {
-  spotlightAround(row.name, 2)
+async function pickPriority(row) {
   const node = drawnNodes.find(n => n.name === row.name)
-  if (node) selectNode(node)
+  // 先开抽屉再取景：抽屉是 flex 子项，它挂上去画布才变窄，
+  // 顺序反了会按「全宽画布」排纵列，右半列直接跑到面板底下
+  if (node) await selectNode(node)
+  await nextTick()
+  spotlightAround(row.name, 2)
 }
 
 /** 聚光灯切换到另一条时，把走廊里对应的行滚进可视区（走廊现在常驻，方便连续切换） */
@@ -1500,7 +1570,11 @@ function drawGraph({ resetView = false } = {}) {
   // 双击节点要用来下钻，必须禁掉 d3 默认的「双击放大」，否则会同时缩放
   svg.on('dblclick.zoom', null)
   // 点空白处取消连线选中（连线自己的 click 会 stopPropagation，不会走到这里）
-  svg.on('click', () => clearEdgeSelection())
+  svg.on('click', () => {
+    clearEdgeSelection()
+    // 节点和连线的 click 都 stopPropagation 了，能走到这里的只有背景：顺手关掉抽屉
+    if (selectedNode.value) closeDrawer()
+  })
 
   // 加载全图时视角归位；下钻合并时沿用当前缩放，画面不跳
   if (resetView) {
@@ -1739,9 +1813,15 @@ function fitNodeSet(nodes, padding = 56, minK = 0.2) {
   const maxY = Math.max(...ys)
   const dx = Math.max(maxX - minX, 1)
   const dy = Math.max(maxY - minY, 1)
-  const k = Math.max(minK, Math.min(1.05, Math.min((w - padding * 2) / dx, (h - padding * 2) / dy)))
+  // 取景要给「走廊」让出位置：它仍是 absolute 浮层，会把纵列最左边几个节点压住
+  const rect = el.getBoundingClientRect()
+  const railEl = document.querySelector('.rail')
+  // 抽屉是 flex 子项，画布宽度已经扣掉它；只有「走廊」还是浮层，需要让开
+  const insL = railEl ? Math.max(0, railEl.getBoundingClientRect().right - rect.left + 12) : 0
+  const availW = Math.max(w - insL, 220)
+  const k = Math.max(minK, Math.min(1.05, Math.min((availW - padding * 2) / dx, (h - padding * 2) / dy)))
   const transform = d3.zoomIdentity
-      .translate(w / 2 - (k * (minX + maxX)) / 2, h / 2 - (k * (minY + maxY)) / 2)
+      .translate(insL + availW / 2 - (k * (minX + maxX)) / 2, h / 2 - (k * (minY + maxY)) / 2)
       .scale(k)
   graphTransform = transform
   zoomTarget.transition().duration(260).call(zoomBehavior.transform, transform)
@@ -1930,7 +2010,7 @@ function dragBehavior() {
       <div v-if="loading" class="canvas-loading">加载中...</div>
 
       <!-- 聚光灯状态条：现在在看哪一档、光里有多少个节点、一键退出 -->
-      <div v-if="spotlightTier > 0" class="spot-bar">
+      <div v-if="spotlightTier > 0" class="spot-bar" :style="{ left: selectedNode ? 'calc(50% - min(340px, 24%))' : '50%' }">
         <span class="spot-tag">
           {{ spotlightTier === 1 ? '本主题' : spotlightTier === 2 ? '纵列' : '单节点' }}
         </span>
@@ -1972,7 +2052,22 @@ function dragBehavior() {
       </div>
 
       <aside v-if="selectedNode" class="drawer">
-        <button class="drawer-close" aria-label="关闭详情" @click="selectedNode = null">×</button>
+        <button class="drawer-close" aria-label="关闭详情" @click="closeDrawer">×</button>
+
+        <!-- 笔记视图：点「出自笔记」里的标题，正文就地展开，不用离开图谱 -->
+        <template v-if="drawerNote">
+          <button class="note-back" @click="backToConcept">← 回到「{{ selectedNode.name }}」</button>
+          <h3 class="note-title">{{ drawerNote.title }}</h3>
+          <p class="note-meta">
+            <span class="badge" :class="drawerNote.status">{{ drawerNote.status === 'parsed' ? '已解析' : '未解析' }}</span>
+            <span>{{ (drawerNote.content || '').length }} 字</span>
+            <span v-if="drawerNote.updatedAt">{{ String(drawerNote.updatedAt).replace('T', ' ').slice(0, 16) }}</span>
+            <button class="mini-btn" @click="openNotePage(drawerNote.id)">阅读页打开 →</button>
+          </p>
+          <div class="markdown" v-html="noteBodyHtml"></div>
+        </template>
+
+        <template v-else>
         <h3>{{ selectedNode.name }}</h3>
         <span class="badge">{{ selectedNode.label }}</span>
         <button class="open-concept" title="在独立页面查看这个概念" @click="openConceptPage(selectedNode.name)">
@@ -2016,34 +2111,43 @@ function dragBehavior() {
           </template>
         </div>
 
-        <h4>关联知识点</h4>
-        <ul>
-          <li v-for="(nb, i) in selectedNode.neighbors" :key="i" class="neighbor-row">
-            <span class="neighbor-text">
-              {{ nb.outgoing ? '→' : '←' }}
-              <b>{{ nb.relation }}</b>
-              {{ nb.otherName }}
-            </span>
-            <span class="neighbor-ops">
-              <button class="mini-btn" @click="openEdgeEditor(edgeOfNeighbor(nb))">改类型</button>
-              <button class="mini-btn danger" @click="confirmDeleteEdge(edgeOfNeighbor(nb))">删除</button>
-            </span>
-          </li>
-          <li v-if="!selectedNode.neighbors.length" class="empty-row">还没有关联知识点</li>
-        </ul>
-
-        <h4>出自笔记</h4>
-        <ul>
-          <li v-for="sn in selectedNode.sourceNotes" :key="sn.noteId">
-            {{ sn.title }}
-          </li>
-          <li v-if="!selectedNode.sourceNotes.length" class="empty-row">没有溯源笔记</li>
-        </ul>
-
-        <div class="drawer-actions">
-          <button class="btn" @click="openMergePanel">合并到其他实体…</button>
-          <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
+        <!-- 宽面板：左边看关系、右边直接进原文，不用滚到底部找「出自笔记」 -->
+        <div class="drawer-cols">
+          <div class="col">
+            <h4>关联知识点</h4>
+            <ul>
+              <li v-for="(nb, i) in selectedNode.neighbors" :key="i" class="neighbor-row">
+                <span class="neighbor-text">
+                  {{ nb.outgoing ? '→' : '←' }}
+                  <b>{{ nb.relation }}</b>
+                  {{ nb.otherName }}
+                </span>
+                <span class="neighbor-ops">
+                  <button class="mini-btn" @click="openEdgeEditor(edgeOfNeighbor(nb))">改类型</button>
+                  <button class="mini-btn danger" @click="confirmDeleteEdge(edgeOfNeighbor(nb))">删除</button>
+                </span>
+              </li>
+              <li v-if="!selectedNode.neighbors.length" class="empty-row">还没有关联知识点</li>
+            </ul>
+          </div>
+          <div class="col">
+            <h4>出自笔记 <span class="col-hint">点标题就地读正文</span></h4>
+            <ul>
+              <li v-for="sn in selectedNode.sourceNotes" :key="sn.noteId" class="src-row">
+                <button class="src-note" @click="openSourceNote(sn)">
+                  <span class="src-title">{{ sn.title }}</span>
+                  <span class="src-go">{{ drawerNoteLoading ? '载入中…' : '正文 →' }}</span>
+                </button>
+              </li>
+              <li v-if="!selectedNode.sourceNotes.length" class="empty-row">没有溯源笔记</li>
+            </ul>
+            <div class="drawer-actions">
+              <button class="btn" @click="openMergePanel">合并到其他实体…</button>
+              <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
+            </div>
+          </div>
         </div>
+        </template>
       </aside>
 
       <!-- 点中连线后的操作条：三要素即后端的边标识 -->
@@ -2355,11 +2459,13 @@ function dragBehavior() {
 }
 
 .drawer {
-  position: absolute;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: min(320px, 85%);
+  /* 抽屉是画布的兄弟节点、不是浮层：占掉宽度而不是盖住画面。
+     absolute 浮层时聚光灯纵列右端会被面板压住；改成 flex 子项后画布真的变窄，
+     ResizeObserver 只平移相机，不会有内容被遮。 */
+  position: relative;
+  flex: 0 0 min(680px, 48%);
+  min-width: 380px;
+  height: 100%;
   padding: 20px;
   overflow-y: auto;
   background: var(--color-surface);
@@ -2569,6 +2675,8 @@ function dragBehavior() {
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid #e2e6ea;
   border-radius: 18px;
+  max-width: calc(100% - 24px);
+  white-space: nowrap;
   box-shadow: 0 2px 10px rgba(20, 40, 70, 0.08);
   font-size: 12px;
   color: #3a4654;
@@ -2627,4 +2735,80 @@ function dragBehavior() {
 .rail-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-meta { color: #8a96a3; font-size: 11px; font-variant-numeric: tabular-nums; }
 .rail-foot { margin: 8px 0 0; font-size: 11px; color: #9aa4af; line-height: 1.5; }
+
+/* ---------- 抽屉第二视图：就地读笔记 ---------- */
+.note-back {
+  margin-bottom: 10px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: #2f6fd0;
+  background: #f2f7ff;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.note-back:hover { background: #e4efff; }
+.note-title { margin: 2px 0 8px; padding-right: 26px; font-size: 17px; line-height: 1.4; }
+.note-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+.markdown {
+  font-size: 13.5px;
+  line-height: 1.8;
+  color: var(--color-text);
+  word-break: break-word;
+}
+.markdown :deep(h1),
+.markdown :deep(h2),
+.markdown :deep(h3),
+.markdown :deep(h4) { margin: 14px 0 8px; line-height: 1.4; }
+.markdown :deep(h2) { font-size: 17px; }
+.markdown :deep(h3) { font-size: 15px; }
+.markdown :deep(p) { margin: 8px 0; }
+.markdown :deep(ul),
+.markdown :deep(ol) { margin: 8px 0; padding-left: 22px; list-style: revert; }
+.markdown :deep(li) { margin: 3px 0; border: none; padding: 0; }
+.markdown :deep(code) { padding: 1px 5px; font-size: 12.5px; background: #f5f7fa; border-radius: 4px; }
+.markdown :deep(pre) { padding: 10px 12px; overflow-x: auto; background: #f5f7fa; border-radius: 8px; }
+.markdown :deep(blockquote) { margin: 8px 0; padding: 4px 12px; color: var(--color-text-muted); border-left: 3px solid #dde5ef; }
+.markdown :deep(hr) { margin: 14px 0; border: none; border-top: 1px solid var(--color-border); }
+
+/* 出自笔记：整行可点，右侧给「正文 →」提示它会在本面板展开 */
+.drawer li.src-row { padding: 0; border-bottom: none; }
+.src-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  font-size: 13px;
+  text-align: left;
+  color: var(--color-text);
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.src-note:hover { color: #1b4b8f; background: #f2f7ff; }
+.src-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.src-go { flex: none; font-size: 12px; color: #2f6fd0; }
+
+/* ---------- 宽面板两列：左关系、右原文 ---------- */
+.drawer-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 18px;
+  align-items: start;
+}
+@media (max-width: 1180px) {
+  .drawer-cols { grid-template-columns: 1fr; }
+}
+.col-hint { margin-left: 6px; font-size: 11px; font-weight: 400; color: #8a97a8; }
 </style>
