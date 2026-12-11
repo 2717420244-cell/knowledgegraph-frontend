@@ -953,9 +953,7 @@ const priorityQueue = computed(() => {
     }
     cross.set(node.name, set.size)
   }
-  const rankOf = level => (
-      level === 'WEAK' ? 0 : level === 'SHAKY' ? 1 : level === 'PROBING' ? 2 : level === 'UNTESTED' ? 3 : 4
-  )
+
   return graphNodes
       .map(n => {
         const m = masteryOf(n.name)
@@ -969,7 +967,10 @@ const priorityQueue = computed(() => {
         }
       })
       .filter(r => r.level !== 'MASTERED')
-      .sort((a, b) => rankOf(a.level) - rankOf(b.level)
+      .sort((a, b) => railPercent(a) - railPercent(b)
+          // 同一个百分比，样本多的排前面：0% 里「测过 3 题全错」比「一题没测」更该先补；
+          // 100% 里「5 题全对」比「蒙对 1 题」更可信
+          || (b.total || 0) - (a.total || 0)
           // 本会话看过的沉到同档末尾：走一步，下一步自己浮上来
           || (railVisited.value.has(a.name) ? 1 : 0) - (railVisited.value.has(b.name) ? 1 : 0)
           || b.cross - a.cross
@@ -977,6 +978,20 @@ const priorityQueue = computed(() => {
           || a.name.localeCompare(b.name, 'zh'))
       .slice(0, 12)
 })
+
+/**
+ * 走廊右侧只显示百分比：12 行要能横着一眼比出先后，「待测 2/3」这种写法读起来像状态、
+ * 不像分数。代价是「没测过」和「测了全错」都显示 0%——这一点由左侧圆点颜色区分
+ * （灰 = 未测、红 = 薄弱），鼠标悬停还能看到「测过几题、对几题」。
+ */
+function railPercent(r) {
+  return Math.round((r.total ? (r.rate || 0) : 0) * 100)
+}
+
+function railMetaTitle(r) {
+  if (!r.total) return `还没测过 · ${r.cross ? r.cross + ' 个跨主题桥' : '度数 ' + r.degree}`
+  return `测过 ${r.total} 题，对 ${Math.round((r.rate || 0) * r.total)} 题`
+}
 
 /** 走廊里点一行：进纵列聚光灯 + 打开抽屉（抽屉里能直接「考它」「按顺序复习」） */
 async function pickPriority(row) {
@@ -2170,7 +2185,7 @@ function dragBehavior() {
       class="rail"
   >
         <h4>优先级走廊</h4>
-        <p class="rail-hint">薄弱 → 待巩固 → 未测 · 没测的按 0% 计 · 同档比桥接数</p>
+        <p class="rail-hint">百分比从低到高 · 同分先看样本 · 没测的按 0% 计</p>
         <button
         v-for="(r, i) in priorityQueue"
         :key="r.name"
@@ -2182,9 +2197,7 @@ function dragBehavior() {
           <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
           <span class="rail-name">{{ r.name }}</span>
           <span v-if="railVisited.has(r.name)" class="rail-done" title="已经走过（记在本机，刷新不丢）">✓</span>
-          <span class="rail-meta">
-            {{ masteryText(r.total, r.rate) }}<template v-if="!r.total"> · {{ r.cross ? r.cross + ' 桥' : r.degree + ' 度' }}</template>
-          </span>
+          <span class="rail-meta" :title="railMetaTitle(r)">{{ railPercent(r) }}%</span>
         </button>
         <p class="rail-foot">
           点一行 → 换一条聚光灯，详情跟着换
