@@ -971,13 +971,21 @@ const priorityQueue = computed(() => {
           // 同一个百分比，样本多的排前面：0% 里「测过 3 题全错」比「一题没测」更该先补；
           // 100% 里「5 题全对」比「蒙对 1 题」更可信
           || (b.total || 0) - (a.total || 0)
-          // 本会话看过的沉到同档末尾：走一步，下一步自己浮上来
-          || (railVisited.value.has(a.name) ? 1 : 0) - (railVisited.value.has(b.name) ? 1 : 0)
+          // 本会话看过的沉到同档末尾：走一步，下一步自己浮上来。
+          // 展开成 300 行时不做这件事——点第 150 行会把它甩到第 296 行，用户当场丢失位置。
+          || (railExpanded.value ? 0 : (railVisited.value.has(a.name) ? 1 : 0) - (railVisited.value.has(b.name) ? 1 : 0))
           || b.cross - a.cross
           || b.degree - a.degree
           || a.name.localeCompare(b.name, 'zh'))
-      .slice(0, 12)
 })
+
+/**
+ * 走廊默认只列前 12 条（一屏能看完，不挡画布）；点「展开全部」才把整个候选池铺开。
+ * 排序不变，展开只是不去截断——所以第 13 条开始就是「暂时还轮不到」的部分。
+ */
+const RAIL_PREVIEW = 12
+const railExpanded = ref(false)
+const railRows = computed(() => (railExpanded.value ? priorityQueue.value : priorityQueue.value.slice(0, RAIL_PREVIEW)))
 
 /**
  * 走廊右侧只显示百分比：12 行要能横着一眼比出先后，「待测 2/3」这种写法读起来像状态、
@@ -2186,23 +2194,30 @@ function dragBehavior() {
   >
         <h4>优先级走廊</h4>
         <p class="rail-hint">百分比从低到高 · 同分先看样本 · 没测的按 0% 计</p>
-        <button
-        v-for="(r, i) in priorityQueue"
-        :key="r.name"
-        class="rail-row"
-        :class="{ on: spotlightTier === 2 && r.name === spotlightName }"
-        @click="pickPriority(r)"
-    >
-          <span class="rail-rank">{{ i + 1 }}</span>
-          <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
-          <span class="rail-name">{{ r.name }}</span>
-          <span v-if="railVisited.has(r.name)" class="rail-done" title="已经走过（记在本机，刷新不丢）">✓</span>
-          <span class="rail-meta" :title="railMetaTitle(r)">{{ railPercent(r) }}%</span>
-        </button>
+        <div class="rail-list">
+          <button
+          v-for="(r, i) in railRows"
+          :key="r.name"
+          class="rail-row"
+          :class="{ on: spotlightTier === 2 && r.name === spotlightName }"
+          @click="pickPriority(r)"
+      >
+            <span class="rail-rank">{{ i + 1 }}</span>
+            <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
+            <span class="rail-name">{{ r.name }}</span>
+            <span v-if="railVisited.has(r.name)" class="rail-done" title="已经走过（记在本机，刷新不丢）">✓</span>
+            <span class="rail-meta" :title="railMetaTitle(r)">{{ railPercent(r) }}%</span>
+          </button>
+        </div>
         <p class="rail-foot">
           点一行 → 换一条聚光灯，详情跟着换
           <button v-if="railVisited.size" class="rail-reset" title="清掉所有勾，走廊从头排" @click.stop="clearRailVisited">清空已看</button>
         </p>
+        <button
+          v-if="priorityQueue.length > RAIL_PREVIEW"
+          class="rail-more"
+          @click.stop="railExpanded = !railExpanded"
+        >{{ railExpanded ? '收起，只看前 12 条' : `展开全部 ${priorityQueue.length} 条` }}</button>
       </aside>
 
       <!-- 缩放控制：演示时不用滚轮也能放大到某个节点 -->
@@ -2888,16 +2903,40 @@ function dragBehavior() {
   position: absolute;
   top: 12px;
   left: 12px;
-  z-index: 5;
+  /* 要盖过左下角的图例（z-index 10）：展开成 300 行时二者会在底部重叠，
+     图例压在「收起」按钮上会让按钮点不动 */
+  z-index: 12;
   width: 208px;
-  max-height: calc(100% - 90px);
-  overflow-y: auto;
+  max-height: calc(100% - 24px);
+  display: flex;
+  flex-direction: column;
   padding: 10px 10px 8px;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid #e2e6ea;
   border-radius: 10px;
   box-shadow: 0 2px 10px rgba(20, 40, 70, 0.08);
 }
+/* 只有列表滚动：标题、脚注、展开按钮固定在卡片里，300 行铺开时也能随手收起 */
+.rail-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+  scrollbar-width: thin;
+}
+.rail-more {
+  flex: 0 0 auto;
+  margin-top: 6px;
+  padding: 5px 6px;
+  font-size: 11px;
+  color: #2f6fd0;
+  background: #f3f7fd;
+  border: 1px solid #dbe6f5;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.rail-more:hover { background: #e8f1fd; }
 .rail h4 { margin: 0 0 2px; font-size: 13px; color: #1f2d3d; }
 .rail-hint { margin: 0 0 8px; font-size: 11px; color: #8a96a3; line-height: 1.5; }
 .rail-row {
