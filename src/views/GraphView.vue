@@ -24,8 +24,10 @@ import { masteryText } from '@/utils/mastery'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
+import { useAuthStore } from '@/stores/auth'
 
 const ui = useUiStore()
+const auth = useAuthStore()
 const router = useRouter()
 
 /** 抽屉里的「打开概念页」：把当前选中的节点带到独立页面，读完能顺手开笔记 */
@@ -651,8 +653,44 @@ const PANEL_SORTS = [
   { key: 'name', label: '名字' },
   { key: 'mastery', label: '掌握度' }
 ]
-/** 走廊里「本会话看过」的条目：走一步它自己沉下去，下一步自然浮上来 */
-const railVisited = ref(new Set())
+/**
+ * 走廊里「已经走过」的条目：走一步它自己沉下去，下一步自然浮上来。
+ *
+ * 存在 localStorage 里、按用户名隔离——以前只存在内存里，刷新或重进图谱就全丢，
+ * 用户会看到「刚走过的又排在前面」，等于每次都要从头再走一遍。
+ */
+const VISITED_KEY_PREFIX = 'kg:rail-visited:'
+const railVisited = ref(loadVisited())
+
+function visitedKey() {
+  return VISITED_KEY_PREFIX + (auth.username || 'anon')
+}
+
+function loadVisited() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(visitedKey()) || '{}')
+    return new Set(Object.keys(raw || {}))
+  } catch {
+    return new Set()
+  }
+}
+
+/** 存「名字 → 时间」，时间先留着：以后要做「看过多久之后又该复习」的过期 */
+function saveVisited(set) {
+  try {
+    const obj = {}
+    for (const name of set) obj[name] = Date.now()
+    localStorage.setItem(visitedKey(), JSON.stringify(obj))
+  } catch {
+    // 隐私模式 / 配额满：退化成「本会话内存」，不影响功能
+  }
+}
+
+/** 清空已看：走廊回到「全员按档位排」的初始状态 */
+function clearRailVisited() {
+  railVisited.value = new Set()
+  saveVisited(railVisited.value)
+}
 
 function inSpotlight(d) { return spotlightSet == null || spotlightSet.has(d.name) }
 function spotlightFade(d) { return inSpotlight(d) ? 1 : 0.04 }
@@ -959,6 +997,7 @@ function markRailVisited(name) {
   const next = new Set(railVisited.value)
   next.add(name)
   railVisited.value = next
+  saveVisited(next)
 }
 
 /** 面板里「更远的结构」按所选口径排序：度数 / 名字 / 掌握度 */
@@ -2142,12 +2181,15 @@ function dragBehavior() {
           <span class="rail-rank">{{ i + 1 }}</span>
           <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
           <span class="rail-name">{{ r.name }}</span>
-          <span v-if="railVisited.has(r.name)" class="rail-done" title="本会话已经走过">✓</span>
+          <span v-if="railVisited.has(r.name)" class="rail-done" title="已经走过（记在本机，刷新不丢）">✓</span>
           <span class="rail-meta">
             {{ masteryText(r.total, r.rate) }}<template v-if="!r.total"> · {{ r.cross ? r.cross + ' 桥' : r.degree + ' 度' }}</template>
           </span>
         </button>
-        <p class="rail-foot">点一行 → 换一条聚光灯，详情跟着换</p>
+        <p class="rail-foot">
+          点一行 → 换一条聚光灯，详情跟着换
+          <button v-if="railVisited.size" class="rail-reset" title="清掉所有勾，走廊从头排" @click.stop="clearRailVisited">清空已看</button>
+        </p>
       </aside>
 
       <!-- 缩放控制：演示时不用滚轮也能放大到某个节点 -->
@@ -2871,6 +2913,11 @@ function dragBehavior() {
 .rail-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-meta { color: #8a96a3; font-size: 11px; font-variant-numeric: tabular-nums; }
 .rail-foot { margin: 8px 0 0; font-size: 11px; color: #9aa4af; line-height: 1.5; }
+.rail-reset {
+  margin-left: 4px; padding: 0; border: 0; background: none; cursor: pointer;
+  font: inherit; color: #5b7fa6; text-decoration: underline; text-underline-offset: 2px;
+}
+.rail-reset:hover { color: #2f5d8a; }
 /* 本会话走过的那一条：不隐藏，只沉到同档末尾并打勾 */
 .rail-done { margin-left: 4px; font-size: 11px; color: #2e9e5b; }
 
