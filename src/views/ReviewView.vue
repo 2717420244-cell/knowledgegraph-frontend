@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getReviewMastery, getReviewPlan, getReviewSession, submitReviewAnswer } from '@/api/review'
 import { useUiStore } from '@/stores/ui'
+import { masteryText } from '@/utils/mastery'
 
 const router = useRouter()
 const route = useRoute()
@@ -276,7 +277,7 @@ onMounted(async () => {
               @click="openConcept(item.name)"
             >
               {{ item.name }}
-              <span class="chip-rate">{{ percent(item.rate) }}</span>
+              <span class="chip-rate">{{ masteryText(item.total, item.rate) }}</span>
             </button>
           </div>
           <p v-else class="muted">还没有待巩固的概念 —— 测过的都答对了。</p>
@@ -305,7 +306,7 @@ onMounted(async () => {
             @click="focusOn(item.name)"
           >
             练「{{ item.name }}」
-            <span class="chip-rate">{{ percent(item.rate) }}</span>
+            <span class="chip-rate">{{ masteryText(item.total, item.rate) }}</span>
           </button>
         </div>
       </section>

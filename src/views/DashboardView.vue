@@ -8,6 +8,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import { getStats, getGaps } from '@/api/graph'
 import { getReviewMastery, getReviewPlan } from '@/api/review'
 import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
+import { masteryText } from '@/utils/mastery'
 import { useRouter } from 'vue-router'
 
 echarts.use([PieChart, BarChart, RadarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, RadarComponent, LegendComponent, CanvasRenderer])
@@ -532,7 +533,7 @@ function openConcept(name) {
               class="m-chip"
               @click="openConcept(item.name)"
             >
-              {{ item.name }}<i>{{ percent(item.rate) }}</i>
+              {{ item.name }}<i>{{ masteryText(item.total, item.rate) }}</i>
             </button>
           </div>
           <p v-else class="gap-ok">

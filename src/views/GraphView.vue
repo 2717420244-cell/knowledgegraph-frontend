@@ -20,6 +20,7 @@ import { createNote, parseNote, getNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf, GAP_COLORS, gapColorOf } from '@/constants/colors'
 import { getReviewMastery } from '@/api/review'
 import { renderMarkdown } from '@/utils/markdown'
+import { masteryText } from '@/utils/mastery'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
@@ -944,7 +945,9 @@ async function pickPriority(row) {
   const node = drawnNodes.find(n => n.name === row.name)
   // 先开抽屉再取景：抽屉是 flex 子项，它挂上去画布才变窄，
   // 顺序反了会按「全宽画布」排纵列，右半列直接跑到面板底下
-  if (node) await selectNode(node)
+  // 注意：走廊里的概念可能低于当前「度数 ≥ 3」过滤、还没画出来，
+  // 这时也要能开抽屉（详情按名字查，不依赖画布），否则点一行只会亮一个点、没有面板
+  await selectNode(node || { name: row.name })
   await nextTick()
   spotlightAround(row.name, 2)
   markRailVisited(row.name)
@@ -2141,7 +2144,7 @@ function dragBehavior() {
           <span class="rail-name">{{ r.name }}</span>
           <span v-if="railVisited.has(r.name)" class="rail-done" title="本会话已经走过">✓</span>
           <span class="rail-meta">
-            {{ Math.round((r.total ? r.rate || 0 : 0) * 100) }}%<template v-if="!r.total || r.total < 3">· {{ r.total ? r.total + ' 题' : (r.cross ? r.cross + ' 桥' : r.degree + ' 度') }}</template>
+            {{ masteryText(r.total, r.rate) }}<template v-if="!r.total"> · {{ r.cross ? r.cross + ' 桥' : r.degree + ' 度' }}</template>
           </span>
         </button>
         <p class="rail-foot">点一行 → 换一条聚光灯，详情跟着换</p>
@@ -2206,7 +2209,7 @@ function dragBehavior() {
           <template v-if="masteryOf(selectedNode.name)">
             <span class="mastery-text">
               测过 {{ masteryOf(selectedNode.name).total }} 次 · 对 {{ masteryOf(selectedNode.name).correct }} 次
-              · 正确率 {{ Math.round(masteryOf(selectedNode.name).rate * 100) }}%
+              · {{ masteryText(masteryOf(selectedNode.name).total, masteryOf(selectedNode.name).rate) }}
             </span>
           </template>
           <template v-else>
