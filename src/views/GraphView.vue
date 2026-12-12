@@ -1165,6 +1165,32 @@ const allNodesById = computed(() => {
   return new Map(graphNodes.map(n => [n.id, n.name]))
 })
 
+/**
+ * 当前图里真实出现的实体类型及其数量。
+ *
+ * <p>类型图例原本固定列 Concept / Person / Event 三个可点项，但本语料 411 个实体全是 Concept，
+ * 另外两个点了什么也不会发生——图例变成了三行装饰。改成只列真的有的类型，
+ * 只剩一种时不再可点（点击隐藏唯一一类等于把图画空），只显示名字与数量。
+ */
+const presentLabels = computed(() => {
+  graphVersion.value
+  const count = new Map()
+  for (const n of graphNodes) {
+    const label = n.label || 'Concept'
+    count.set(label, (count.get(label) || 0) + 1)
+  }
+  return GRAPH_LABELS.filter(l => count.has(l)).map(l => ({ label: l, count: count.get(l) }))
+})
+
+/**
+ * 图例是否值得显示。类型/主题模式下图例就是「按实体类型过滤」，只有一类时既滤不出东西、
+ * 又会和左侧走廊面板互相压住，直接不画；缺口/掌握度模式的图例是颜色含义说明，始终保留。
+ */
+const showLegend = computed(() => {
+  if (colorMode.value === 'label' || colorMode.value === 'topic') return presentLabels.value.length > 1
+  return true
+})
+
 /** 下位 → 上位（只认同一主题、且两端都还在候选池里的 IS_A 边） */
 const isaParentOf = computed(() => {
   graphVersion.value
@@ -2884,29 +2910,32 @@ function dragBehavior() {
         <button class="mini-btn" title="取消选中" @click="clearEdgeSelection">×</button>
       </div>
 
-      <div class="legend">
+      <div v-if="showLegend" class="legend">
         <template v-if="colorMode === 'label'">
           <span
-              v-for="label in GRAPH_LABELS"
-              :key="label"
+              v-for="item in presentLabels"
+              :key="item.label"
               class="legend-item"
-              :class="{ off: hiddenLabels.has(label) }"
-              @click="toggleLabel(label)"
+              :class="{ off: hiddenLabels.has(item.label), static: presentLabels.length < 2 }"
+              :title="presentLabels.length > 1 ? '点击隐藏/显示这类实体' : ''"
+              @click="presentLabels.length > 1 && toggleLabel(item.label)"
           >
-            <i :style="{ background: LABEL_COLORS[label] }"></i>{{ label }}
+            <i :style="{ background: LABEL_COLORS[item.label] }"></i>{{ item.label }}
+            <em class="legend-count">{{ item.count }}</em>
           </span>
+          <span v-if="presentLabels.length < 2" class="legend-note">本语料只有一类实体，颜色即实体类型</span>
         </template>
         <template v-else-if="colorMode === 'topic'">
           <!-- 主题模式下实体过滤仍可点；颜色图例改为说明——32 个主题列不下，明细在「主题」页 -->
           <span
-              v-for="label in GRAPH_LABELS"
-              :key="'f-' + label"
+              v-for="item in presentLabels"
+              :key="'f-' + item.label"
               class="legend-item"
-              :class="{ off: hiddenLabels.has(label) }"
-              title="点击隐藏/显示这类实体（着色与它无关）"
-              @click="toggleLabel(label)"
+              :class="{ off: hiddenLabels.has(item.label), static: presentLabels.length < 2 }"
+              :title="presentLabels.length > 1 ? '点击隐藏/显示这类实体（着色与它无关）' : ''"
+              @click="presentLabels.length > 1 && toggleLabel(item.label)"
           >
-            {{ label }}
+            {{ item.label }}
           </span>
           <span class="legend-note">颜色 = 主题聚簇，明细见「主题」页 · 灰色 = 未归类</span>
         </template>
@@ -3160,8 +3189,10 @@ function dragBehavior() {
 
 .legend {
   position: absolute;
-  left: 16px;
+  right: 72px;
   bottom: 16px;
+  max-width: min(760px, calc(100% - 320px));
+  justify-content: flex-end;
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
@@ -3184,6 +3215,12 @@ function dragBehavior() {
 }
 .legend-item:hover { background: #f0f4f8; }
 .legend-item.off { opacity: .4; text-decoration: line-through; }
+.legend-count {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--color-text-faint);
+  margin-left: 1px;
+}
 .legend-note {
   display: inline-flex;
   align-items: center;
