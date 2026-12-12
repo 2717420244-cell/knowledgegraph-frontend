@@ -855,10 +855,16 @@ function spotlightAround(name, tier = 2) {
   columnState.value = tier === 2
     ? { name, up, down, farUp, farDown }
     : null
-  if (tier === 2 && (up.length || down.length)) nextTick(() => arrangeColumn(name, [up], [down]))
+  if (tier === 2 && (up.length || down.length)) {
+    // 纵列排好后再推镜头，两段动作同时发生（点往列里滑、相机同时拉近），
+    // 时间设成和坐标过渡一样的 460ms，否则会出现「点先到位、镜头后追」的二段感
+    nextTick(() => arrangeColumn(name, [up], [down]))
+  }
   applyVisualState()
   // 档 3 只剩目标与一跳邻居，视口不拉近的话画面大半是空的
   if (tier === 3) nextTick(() => fitNodeSet(graphNodes.filter(n => names.has(n.name)), 90, 0.9))
+  // 档 2 也推一次：纵列按「画布中央」算，但相机可能在别处，不推就只看到列的一半
+  if (tier === 2) nextTick(() => fitNodeSet(graphNodes.filter(n => names.has(n.name)), 84, 0.85, 460))
 }
 
 /** 纵列排布：前置在上、目标居中、后继在下，同层横向摊开，全部 fx/fy 钉住 */
@@ -913,25 +919,139 @@ function arrangeColumn(name, up, down) {
   place(down, 1)
   const target = graphNodes.find(n => n.name === name)
   if (target) {
-    target.fx = cx
-    target.fy = cy
-    target.x = cx
-    target.y = cy
+    // cx/cy 是屏幕坐标，和上面 place() 一样要换算回图坐标；
+    // 不换算的话，相机不在原点时目标会被钉到画面外（缩放后尤其明显）
+    const t = d3.zoomTransform(svgRef.value)
+    const gx = (cx - t.x) / t.k
+    const gy = (cy - t.y) / t.k
+    target.fx = gx
+    target.fy = gy
+    target.x = gx
+    target.y = gy
   }
   // 直接停仿真、自己把坐标写进 DOM。交给 tick 不行：重画后那次 normalizeLayout
   // 会按 bbox 重新压缩所有坐标，刚排好的纵列会被重新压成一团（第一版就是这么没的）
   simulation?.stop()
   settled = true
-  applyPositionsNow()
+  // 从「当前散落的位置」滑到纵列，而不是瞬移过去：读者要看清「是这几个点挪过去了」。
+  // 刚重画完的画布还没有 cx/cy（首个 tick 是异步的），那时没有起点可比，直接落位
+  if (!morphToColumn()) applyPositionsNow()
+  // 目标脉冲：告诉眼睛「从这一颗开始看」
+  pulseTarget(target)
 }
 
 /**
- * 优先级走廊：状态 → 桥接数 → 度数 → 名字。
+ * 把节点从当前位置 d3 过渡到它们的新坐标（arrangeColumn 刚钉好的 fx/fy）。
+ *
+ * 为什么不用 tick：纵列是人工指定坐标，一旦让 tick 跑，normalizeLayout 会按 bbox
+ * 重新压一遍，列就散了。所以「位移」这件事只能由 d3 的 attr 过渡来做：
+ * 起点是 DOM 上此刻的 cx/cy，终点是 node.x/node.y（applyPositionsNow 写的同一批值）。
+ */
+function morphToColumn() {
+  if (!svgRef.value) return false
+  const svg = d3.select(svgRef.value)
+  const circles = svg.selectAll('circle.node')
+  // 刚重画完的画布还没写 cx（tick 是异步的）：没有起点，过渡会从 0,0 飞出来
+  if (circles.empty() || circles.attr('cx') == null) return false
+  const DUR = 460
+  const ease = d3.easeCubicInOut
+  // 半路被打断（抽屉开合、再次点别的行）时把终点补齐：
+  // 过渡被 interrupt 会停在中间值，节点对象上的 x/y 却已经是终点，不止一次就永久错位
+  const settle = () => applyPositionsNow()
+
+  const ends = new Map(drawnNodes.map(n => [n.name, { x: n.x, y: n.y }]))
+  circles
+      .interrupt('column')
+      .transition('column')
+      .duration(DUR)
+      .ease(ease)
+      .attr('cx', d => ends.get(d.name)?.x ?? d.x)
+      .attr('cy', d => ends.get(d.name)?.y ?? d.y)
+      .on('end interrupt', settle)
+
+  svg.selectAll('text.nl')
+      .interrupt('column')
+      .transition('column')
+      .duration(DUR)
+      .ease(ease)
+      .attr('x', d => ends.get(d.name)?.x ?? d.x)
+      .attr('y', d => ends.get(d.name)?.y ?? d.y)
+      // 明暗交给 CSS 过渡（见 <style> 里的 circle.node / text.nl）：
+      // d3 与 CSS 各管一半属性，互不打断——两个都动 opacity 会互相覆盖成闪烁
+
+  // 线的端点要跟着两端的点走。line 的过渡起点是此刻的 DOM 属性，
+  // 终点用 linkEndPoint 再算一次（箭头要收在圆边上）
+  svg.selectAll('g > line')
+      .interrupt('column')
+      .transition('column')
+      .duration(DUR)
+      .ease(ease)
+      .attr('x1', d => d.source.x)
+      .attr('y1', d => d.source.y)
+      .attr('x2', d => linkEndPoint(d).x)
+      .attr('y2', d => linkEndPoint(d).y)
+
+  return true
+}
+
+/**
+ * 目标节点的脉冲环：在 zoom 层里插两圈 diverging 的圆，900ms 后自己删掉。
+ *
+ * 不改节点自身的 r：r 是 nodeRadius 算出来的，改它会被 applyPositionsNow
+ * 下次刷回原值，动画半路「停住」；而且 r 参与 collide 力，动它会扰乱布局。
+ */
+let pulseTimer = null
+function pulseTarget(node) {
+  const layer = d3.select(svgRef.value).select('g.zoom-layer')
+  if (!layer.size() || !node || node.x == null) return
+  // 连点时旧环可能还没走完：先清干净，避免画布上叠着三四圈
+  if (pulseTimer) clearTimeout(pulseTimer)
+  layer.selectAll('circle.pulse-ring').interrupt().remove()
+  for (let i = 0; i < 2; i++) {
+    layer.append('circle')
+        .attr('class', 'pulse-ring')
+        .attr('cx', node.x)
+        .attr('cy', node.y)
+        .attr('r', nodeRadius(node) + 2)
+        .attr('fill', 'none')
+        .attr('stroke', '#3268a8')
+        .attr('stroke-width', 2)
+        .attr('pointer-events', 'none')
+        .style('opacity', 0)
+        .transition()
+        .delay(i * 180)
+        .duration(700)
+        .ease(d3.easeCubicOut)
+        .attrTween('r', function (d, idx, a) {
+          const self = this
+          const interpolateR = d3.interpolate(a, nodeRadius(node) + 34)
+          return t => {
+            // 每帧重读 node.x/y：坐标过渡期间点还在动，环不跟就会脱靶
+            d3.select(self).attr('cx', node.x).attr('cy', node.y)
+            return interpolateR(t)
+          }
+        })
+        .style('opacity', 0.75)
+        .transition()
+        .duration(260)
+        .style('opacity', 0)
+        .remove()
+  }
+  pulseTimer = setTimeout(() => {
+    layer.selectAll('circle.pulse-ring').remove()
+    pulseTimer = null
+  }, 1300)
+}
+
+/*
  * 状态序 WEAK → SHAKY → PROBING → UNTESTED；已掌握的直接不进队列。
  * 空账号（全未测）时自动退化成「桥多的先测」——这正是冷启动该问的第一个问题：
  * 「哪一块答对答错都能说明一片」。
+ *
+ * 这里返回的是「一名一行」的原始候选池；走廊真正显示的行由 priorityQueue 在它之上
+ * 折叠同族下位节点得到（见 isaParentOf / isaChildrenOf）。分两步是为了避免 priorityQueue 自引用成环。
  */
-const priorityQueue = computed(() => {
+const priorityRows = computed(() => {
   graphVersion.value
   topicVersion.value
   masterySummary.value
@@ -967,25 +1087,336 @@ const priorityQueue = computed(() => {
         }
       })
       .filter(r => r.level !== 'MASTERED')
-      .sort((a, b) => railPercent(a) - railPercent(b)
-          // 同一个百分比，样本多的排前面：0% 里「测过 3 题全错」比「一题没测」更该先补；
-          // 100% 里「5 题全对」比「蒙对 1 题」更可信
-          || (b.total || 0) - (a.total || 0)
-          // 本会话看过的沉到同档末尾：走一步，下一步自己浮上来。
-          // 展开成 300 行时不做这件事——点第 150 行会把它甩到第 296 行，用户当场丢失位置。
-          || (railExpanded.value ? 0 : (railVisited.value.has(a.name) ? 1 : 0) - (railVisited.value.has(b.name) ? 1 : 0))
-          || b.cross - a.cross
-          || b.degree - a.degree
-          || a.name.localeCompare(b.name, 'zh'))
+      .sort(prioritySort)
 })
 
 /**
- * 走廊默认只列前 12 条（一屏能看完，不挡画布）；点「展开全部」才把整个候选池铺开。
- * 排序不变，展开只是不去截断——所以第 13 条开始就是「暂时还轮不到」的部分。
+ * 走廊的排序规则，折叠前后共用一份：折叠会把「一族里最该补的那条」的百分比提到父行上，
+ * 排序必须跟着换，否则父行还按自己的高百分比沉在下面，弱的下位就被藏起来看不见了。
  */
-const RAIL_PREVIEW = 12
-const railExpanded = ref(false)
-const railRows = computed(() => (railExpanded.value ? priorityQueue.value : priorityQueue.value.slice(0, RAIL_PREVIEW)))
+function prioritySort(a, b) {
+  return railPercent(a) - railPercent(b)
+      // 同一个百分比，样本多的排前面：0% 里「测过 3 题全错」比「一题没测」更该先补；
+      // 100% 里「5 题全对」比「蒙对 1 题」更可信
+      || (b.total || 0) - (a.total || 0)
+      // 本会话看过的沉到同档末尾：走一步，下一步自己浮上来。
+      // 展开成 300 行时不做这件事——点第 150 行会把它甩到第 296 行，用户当场丢失位置。
+      || (railStableOrder() ? 0 : (railVisited.value.has(a.name) ? 1 : 0) - (railVisited.value.has(b.name) ? 1 : 0))
+      || b.cross - a.cross
+      || b.degree - a.degree
+      || a.name.localeCompare(b.name, 'zh')
+}
+
+/*
+ * ==================== 折叠：被 IS_A 收进某个概念的节点不再单独占一行 ====================
+ *
+ * 「球菌 / 杆菌 / 螺旋菌 / 弧菌」在图里本来就各挂一条 IS_A 指向「细菌」，
+ * 平铺时却是四行，读起来像四件不同的事，复习起来也是同一块内容问四遍。
+ * 折叠之后「细菌 1 行 · 含 4 个下位」，点开才展开——行数从 117 条降到 92 条（test2 实测）。
+ *
+ * 三条约束，每条都对着一个具体的坏结果：
+ * 1. 只在同一个主题里折。跨主题折会把「细菌的形态」这一类的成员全收进 0 号簇的「原核生物」，
+ *    那一类会整类变空、从大类页直接消失（实测正是如此）。
+ * 2. 上位自己已掌握/不在队列时不折。上位不出现在走廊里，下位再被藏起来就彻底没入口了。
+ * 3. 折叠只影响「谁占一行」，不影响可达性：父行右侧的「含 N」点开就是这几个下位，
+ *    一个不少，也一个不漏。所以这不是删数据，是排版。
+ */
+const ISA_RELATION = 'IS_A'
+/** true = 折叠（默认）；false = 一名一行。偏好存本机，按用户名隔离，和「已看」同一套做法 */
+const RAIL_FOLD_KEY = 'kg:rail-isa-fold:'
+const railFold = ref(loadRailFold())
+
+function railFoldKey() {
+  return RAIL_FOLD_KEY + (auth.username || 'anon')
+}
+
+function loadRailFold() {
+  try {
+    // 没存过就走折叠：117 行的第一眼体验就是这个功能要解决的问题
+    return localStorage.getItem(railFoldKey()) !== '0'
+  } catch {
+    return true
+  }
+}
+
+function toggleRailFold() {
+  railFold.value = !railFold.value
+  try {
+    localStorage.setItem(railFoldKey(), railFold.value ? '1' : '0')
+  } catch {
+    // 隐私模式：只在本会话生效
+  }
+}
+
+function endName(v) {
+  if (v && typeof v === 'object') return v.name || null
+  return allNodesById.value.get(v) ?? idToName.get(v) ?? null
+}
+
+/**
+ * 全部节点的 id → 名字，与「画不画」无关。
+ *
+ * 不能用模块级 idToName：那张表在 drawGraph 里按**过滤后**的节点建（默认度数 ≥ 3，只有 37 条），
+ * 而 graphLinks 里 155 条边的端点都是 Neo4j elementId。拿 37 条的表去解析「球菌 IS_A 细菌」这种
+ * 两端都低于阈值的边，两端都查不到名字、整条边被丢掉，折叠就只剩零星两族（实测折叠前后只差 2 行）。
+ */
+const allNodesById = computed(() => {
+  graphVersion.value
+  return new Map(graphNodes.map(n => [n.id, n.name]))
+})
+
+/** 下位 → 上位（只认同一主题、且两端都还在候选池里的 IS_A 边） */
+const isaParentOf = computed(() => {
+  graphVersion.value
+  topicVersion.value
+  const inQueue = new Set(priorityRows.value.map(r => r.name))
+  const topicOf = n => topicAssignments?.[n] ?? -1
+  const pairs = new Map()
+  for (const l of graphLinks) {
+    if (l.relation !== ISA_RELATION) continue
+    const child = endName(l.source)
+    const parent = endName(l.target)
+    if (!child || !parent || child === parent) continue
+    if (!inQueue.has(child) || !inQueue.has(parent)) continue
+    if (topicOf(child) !== topicOf(parent)) continue
+    if (!pairs.has(child)) pairs.set(child, new Set())
+    pairs.get(child).add(parent)
+  }
+  // 一个下位只挂一个上位：优先度数高的（它更可能是这一族的代表），再按名字，保证同一份数据每次结果一样。
+  // 蓝细菌同时 IS_A 原核生物 / 单细胞生物 / 自养生物，挂到度数最高的「原核生物」。
+  const deg = new Map(priorityRows.value.map(r => [r.name, r.degree || 0]))
+  const parentOf = new Map()
+  for (const [child, ps] of pairs) {
+    parentOf.set(child, [...ps].sort((a, b) => (deg.get(b) - deg.get(a)) || a.localeCompare(b, 'zh'))[0])
+  }
+  // 破环：抽取器偶尔把「记忆 ⇄ 长期记忆」这类互相包含也标成 IS_A（实测 demo 账号就有）。
+  // 不处理的话两边都算出「我的父类是对方」，于是互为下位、一起被藏起来——两行同时从走廊消失，
+  // 这是真丢数据，不是排版。环里只保留度数最高的那个当父，其余断开挂到它下面。
+  for (const child of [...parentOf.keys()]) {
+    const seen = [child]
+    let cur = child
+    for (;;) {
+      const p = parentOf.get(cur)
+      if (!p) break
+      if (p === child) {
+        // 回到起点 = 找到一个环；环上度数最高的那个当「根」，其余全部指向它。
+        // 根自己必须断开（否则环上还留着「根 → 某个已被指回根的节点」的半条边）
+        const ring = seen
+        const root = ring.slice().sort((a, b) => (deg.get(b) - deg.get(a)) || a.localeCompare(b, 'zh'))[0]
+        for (const n of ring) {
+          if (n === root) parentOf.delete(n)
+          else parentOf.set(n, root)
+        }
+        break
+      }
+      if (seen.includes(p)) break // 撞上别的环，交给它自己那轮处理
+      seen.push(p)
+      cur = p
+    }
+  }
+  return parentOf
+})
+
+/** 上位 → 它要收起来的全部下位（沿 IS_A 一路往上归到最顶那个还站得住的祖先） */
+const isaChildrenOf = computed(() => {
+  const parentOf = isaParentOf.value
+  // 链式 IS_A：噬菌体 → 细菌病毒 → 病毒。中间那层也被折走了，所以要一路走到顶，
+  // 否则噬菌体挂在一个不在列表里的父行下，等于凭空消失。
+  const rootOf = name => {
+    const seen = new Set([name])
+    let cur = name
+    for (;;) {
+      const p = parentOf.get(cur)
+      if (!p || seen.has(p)) return cur // seen 兜环：脏数据里 IS_A 自己绕回自己时不能死循环
+      seen.add(p)
+      cur = p
+    }
+  }
+  const out = new Map()
+  for (const child of parentOf.keys()) {
+    const root = rootOf(child)
+    if (root === child) continue // 成环且自己就是顶：不折，宁可多一行
+    if (!out.has(root)) out.set(root, [])
+    out.get(root).push(child)
+  }
+  return out
+})
+
+/** 折叠后的一族里「最该补的那条」：百分比最低，同百分比看得多（样本足）的 */
+function weakestOf(rows) {
+  let w = rows[0]
+  for (const r of rows) {
+    const d = railPercent(r) - railPercent(w)
+    if (d < 0 || (d === 0 && (r.total || 0) > (w.total || 0))) w = r
+  }
+  return w
+}
+
+/**
+ * 走廊真正显示的行：一名一行池 → 折叠 → 按「这一族最该补的那条」重新排序。
+ * 每行多出 children（被收起来的下位，仍是原来那批对象，点开可单独点进去）。
+ */
+const priorityQueue = computed(() => {
+  const rows = priorityRows.value
+  if (!railFold.value || !isaChildrenOf.value.size) return rows
+  const byName = new Map(rows.map(r => [r.name, r]))
+  const childrenOf = isaChildrenOf.value
+  const hidden = new Set()
+  for (const list of childrenOf.values()) for (const c of list) hidden.add(c)
+  const out = []
+  for (const r of rows) {
+    if (hidden.has(r.name)) continue
+    const kids = (childrenOf.get(r.name) || []).map(n => byName.get(n)).filter(Boolean)
+    if (!kids.length) {
+      out.push(r)
+      continue
+    }
+    // 行上显示的是这一族的「最该补」那条（可能就是某个下位），但点进去的对象仍是本体：
+    // name 保持父类（点击、高亮、「已看」都按父类记），百分比与圆点色取 worst
+    // ——这样「这族里有一条 0%」不会被父类自己的 80% 盖住。
+    const worst = weakestOf([r, ...kids])
+    out.push({ ...worst, name: r.name, worst, children: kids })
+  }
+  return out.sort(prioritySort)
+})
+
+/** 展开过的族（只存父行名字；折叠开关关掉时这份状态留着，重新打开还能接上） */
+const expandedFamilies = ref(new Set())
+
+function toggleFamily(name) {
+  const next = new Set(expandedFamilies.value)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  expandedFamilies.value = next
+}
+
+/** 被折叠起来的总行数：脚注上要说清「还有 N 条不是没了，是被收进父行」 */
+const foldedCount = computed(() => {
+  let n = 0
+  for (const list of isaChildrenOf.value.values()) n += list.length
+  return railFold.value ? n : 0
+})
+
+/**
+ * 走廊按簇分大类。
+ *
+ * 117 行平铺时，「杆菌 / 球菌 / 螺旋菌 / 弧菌」各占一行，读起来像四件不同的事；
+ * 它们其实是「原核生物」这一族的成员，排四遍就等于同一块内容问四遍。
+ * 分簇之后一屏是「细胞的结构与统一性 33 条 · 显微镜与操作 30 条 …」，
+ * 展开某一类，里面仍是原来那套掌握度排序——只是先分成大类，再在类里排先后。
+ *
+ * 簇归属来自后端 /graph/topics（标签传播），主题着色与分区布局也在用同一份，
+ * 这里只是把它多接了一条线，没有新增算法。
+ */
+
+/**
+ * 后端用「度数最高的那个概念」给簇命名（GraphTopicAlgorithm#buildTopic），
+ * 于是装着整块细胞结构的 0 号簇叫「蓝细菌」、装着生命系统层次的 3 号簇叫「器官」。
+ * 这里给已知的簇换一个人能看懂的名字；表里没有的新簇原样显示，不会显示成空白。
+ */
+const TOPIC_ALIAS = {
+  '蓝细菌': '细胞的结构与统一性',
+  '光学显微镜': '显微镜与操作',
+  '病毒': '病毒与寄生',
+  '器官': '生命系统的结构层次',
+  '细胞多样性': '细胞的多样性',
+  '细胞学说': '细胞学说与人物',
+  '真菌': '真菌',
+  '细胞': '细胞与显微发现',
+  '细菌': '细菌的形态',
+  '未归类': '未归类'
+}
+
+function topicDisplayName(id) {
+  const raw = topicMeta?.get(id)?.name || '未归类'
+  return TOPIC_ALIAS[raw] || raw
+}
+
+/**
+ * 走廊是「进入式」的两级：先看大类，点进去只看这一类。
+ *
+ * 折叠版试过一版：10 个类都挂在同一张卡里，开一个就把相邻的类挤下去，
+ * 想比「这一类还剩几条」得反复开合，卡片高度也跟着跳。
+ * 分级之后一屏只有一层信息：大类页永远 10 行，类内页永远只有这一类的成员。
+ */
+
+/** 'groups' = 大类页；'group' = 某一类的类内页；'flat' = 不分大类的平铺列表 */
+const railView = ref('groups')
+/** 进类内页时记住是哪一类（存 id，不存对象——刷新或重算后对象会换新引用） */
+const railGroupId = ref(null)
+
+const railGroups = computed(() => {
+  topicVersion.value // 依赖：loadTopics 完成后要重算
+  const buckets = new Map()
+  for (const r of priorityQueue.value) {
+    const id = topicAssignments?.[r.name] ?? -1
+    if (!buckets.has(id)) buckets.set(id, [])
+    buckets.get(id).push(r)
+  }
+  const groups = []
+  for (const [id, rows] of buckets) {
+    const pcts = rows.map(railPercent)
+    groups.push({
+      id,
+      name: topicDisplayName(id),
+      rows,
+      size: rows.length,
+      // 这一类里有几行是「一族」、一共收了多少个下位：大类页上不摊开，但得让人知道没丢
+      folded: rows.reduce((a, r) => a + (r.children?.length || 0), 0),
+      // 组间排序看「最该补的那条有多低」：哪一类里躺着 0% 的漏网之鱼，就先开哪一类
+      best: Math.min(...pcts),
+      avg: Math.round(pcts.reduce((a, b) => a + b, 0) / rows.length)
+    })
+  }
+  // 组间排序：先看「最该补的那条有多低」，再看整类平均——两类都有 0% 的漏网之鱼时，
+  // 整类平均 0% 的那一类显然更该先开，而不是按名字碰运气
+  groups.sort((a, b) => a.best - b.best || a.avg - b.avg || b.size - a.size || a.name.localeCompare(b.name, 'zh'))
+  return groups
+})
+
+/** 当前打开的类；它已经从候选池里消失（比如整类都掌握了）时返回 null，模板会退回大类页 */
+const currentGroup = computed(() =>
+    railView.value === 'group'
+        ? railGroups.value.find(g => g.id === railGroupId.value) || null
+        : null)
+
+/** 类内页底部的「下一个大类」：按大类页的排序取下一个，末尾回到第一个 */
+const nextGroup = computed(() => {
+  if (!currentGroup.value || railGroups.value.length < 2) return null
+  const i = railGroups.value.findIndex(g => g.id === currentGroup.value.id)
+  return railGroups.value[(i + 1) % railGroups.value.length]
+})
+
+function openGroup(id) {
+  railGroupId.value = id
+  railView.value = 'group'
+}
+
+function backToGroups() {
+  railView.value = 'groups'
+  railGroupId.value = null
+}
+
+function openNextGroup() {
+  if (nextGroup.value) openGroup(nextGroup.value.id)
+}
+
+/** 平铺入口：不分大类，直接看全部候选。类名认不出来时给一条退路 */
+function openFlat() {
+  railView.value = 'flat'
+  railGroupId.value = null
+}
+
+/**
+ * 要不要让「看过的沉底」失效（返回 true = 保持稳定顺序，不许重新排序）。
+ *
+ * 只有类内页做沉底：类内页就是「按顺序把这一类过完」，走一条沉一条才接得上；
+ * 大类页要的是稳定的类顺序，类名跟着跳会让人找不回刚才那一类。
+ * 注意这里读 railView 而不是 railGroups——否则 priorityQueue → railGroups → priorityQueue 成环。
+ */
+function railStableOrder() {
+  return railView.value !== 'group'
+}
 
 /**
  * 走廊右侧只显示百分比：12 行要能横着一眼比出先后，「待测 2/3」这种写法读起来像状态、
@@ -997,6 +1428,13 @@ function railPercent(r) {
 }
 
 function railMetaTitle(r) {
+  // 族行显示的是「这一族里最该补的那条」的百分比，名字却是父类，
+  // 所以 tooltip 必须点明这个分数属于谁，否则「原核生物 0%」会被读成原核生物自己没掌握。
+  if (r.children?.length) {
+    const worstName = r.worst?.name || r.name
+    const kids = r.children.map(c => `${c.name} ${railPercent(c)}%`).join('、')
+    return `这一族 ${r.children.length + 1} 个概念，最低的是「${worstName} ${railPercent(r)}%」\n下位：${kids}`
+  }
   if (!r.total) return `还没测过 · ${r.cross ? r.cross + ' 个跨主题桥' : '度数 ' + r.degree}`
   return `测过 ${r.total} 题，对 ${Math.round((r.rate || 0) * r.total)} 题`
 }
@@ -1710,8 +2148,9 @@ function drawGraph({ resetView = false } = {}) {
 
   const svg = d3.select(el)
 
-  // 缩放容器（后面加 zoom 用）
-  const container = svg.append('g')
+  // 缩放容器（后面加 zoom 用）。加 class：目标脉冲环要往这一层插，
+  // 不能往 svg 顶层插——顶层不在 zoom 变换里，相机一动环就跟节点分家
+  const container = svg.append('g').attr('class', 'zoom-layer')
   // 簇凸包要画在连线下面：先建层，再依次建连线/节点/标签
   hullGroupEl = container.append('g').attr('class', 'hulls').style('pointer-events', 'none')
   const hullGroup = hullGroupEl
@@ -1965,7 +2404,7 @@ function normalizeLayout(padding = 36) {
  * minK 是缩放下限——缩放改的是相机，字会跟着变小；压到 0.5 时 12px 的标签只剩 6px，
  * 等于「放大了一簇、丢掉了所有名字」，所以宁可让边缘被裁掉，也要保住可读性。
  */
-function fitNodeSet(nodes, padding = 56, minK = 0.2) {
+function fitNodeSet(nodes, padding = 56, minK = 0.2, duration = 260) {
   if (!zoomTarget || !zoomBehavior || !svgRef.value || !nodes.length) return
   const el = svgRef.value
   const w = el.clientWidth
@@ -1990,7 +2429,7 @@ function fitNodeSet(nodes, padding = 56, minK = 0.2) {
       .translate(insL + availW / 2 - (k * (minX + maxX)) / 2, h / 2 - (k * (minY + maxY)) / 2)
       .scale(k)
   graphTransform = transform
-  zoomTarget.transition().duration(260).call(zoomBehavior.transform, transform)
+  zoomTarget.transition().duration(duration).call(zoomBehavior.transform, transform)
 }
 
 function fitGraph(padding = 56) {
@@ -2176,7 +2615,16 @@ function dragBehavior() {
       <div v-if="loading" class="canvas-loading">加载中...</div>
 
       <!-- 聚光灯状态条：现在在看哪一档、光里有多少个节点、一键退出 -->
-      <div v-if="spotlightTier > 0" class="spot-bar" :style="{ left: selectedNode ? 'calc(50% - min(340px, 24%))' : '50%' }">
+      <div
+        v-if="spotlightTier > 0"
+        class="spot-bar"
+        :style="{
+          right: selectedNode ? 'max(380px, min(680px, 48%))' : '12px',
+          maxWidth: selectedNode
+            ? 'calc(100% - 258px - max(380px, min(680px, 48%)))'
+            : 'calc(100% - 270px)'
+        }"
+      >
         <span class="spot-tag">
           {{ spotlightTier === 1 ? '本主题' : spotlightTier === 2 ? '纵列' : '单节点' }}
         </span>
@@ -2192,32 +2640,102 @@ function dragBehavior() {
       ref="railRef"
       class="rail"
   >
-        <h4>优先级走廊</h4>
-        <p class="rail-hint">百分比从低到高 · 同分先看样本 · 没测的按 0% 计</p>
-        <div class="rail-list">
+        <h4>{{ railView === 'group' && currentGroup ? currentGroup.name : '优先级走廊' }}</h4>
+        <p class="rail-hint">{{ railView === 'group' && currentGroup
+          ? `这一类 ${currentGroup.size} 行 · 从最该补的开始`
+          : railView === 'flat'
+            ? `不分大类，${priorityQueue.length} 行按掌握度平铺`
+            : '按大类分组 · 点进去只看这一类 · 没测的按 0% 计' }}</p>
+
+        <!-- 第一层：大类页。一行一类，点它进类内页 -->
+        <div v-if="railView === 'groups'" class="rail-list">
           <button
-          v-for="(r, i) in railRows"
-          :key="r.name"
-          class="rail-row"
-          :class="{ on: spotlightTier === 2 && r.name === spotlightName }"
-          @click="pickPriority(r)"
-      >
-            <span class="rail-rank">{{ i + 1 }}</span>
-            <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
-            <span class="rail-name">{{ r.name }}</span>
-            <span v-if="railVisited.has(r.name)" class="rail-done" title="已经走过（记在本机，刷新不丢）">✓</span>
-            <span class="rail-meta" :title="railMetaTitle(r)">{{ railPercent(r) }}%</span>
+              v-for="g in railGroups"
+              :key="g.id"
+              class="rail-group-head"
+              :title="`${g.name}：${g.size} 行${g.folded ? `（另有 ${g.folded} 个下位折在里面）` : ''}，平均 ${g.avg}%，最低 ${g.best}%`"
+              @click.stop="openGroup(g.id)"
+          >
+            <span class="rail-group-name">{{ g.name }}</span>
+            <span class="rail-group-count">{{ g.size }}</span>
+            <span class="rail-meta">{{ g.avg }}%</span>
+            <span class="rail-caret">›</span>
           </button>
         </div>
+
+        <!-- 第二层：类内页 / 平铺页。列全部成员，顺序即复习顺序 -->
+        <template v-else>
+          <button class="rail-back" @click.stop="backToGroups">‹ 返回大类（{{ railGroups.length }} 类）</button>
+          <div class="rail-list">
+            <!-- 一族占一行：父行右侧「含 N」点开就地铺出下位，点下位才是进入下位本身 -->
+            <div
+                v-for="(r, i) in (railView === 'flat' ? priorityQueue : currentGroup.rows)"
+                :key="r.name"
+                class="rail-item"
+            >
+              <div class="rail-line">
+                <button
+                    class="rail-row"
+                    :class="{ on: spotlightTier === 2 && r.name === spotlightName, fam: !!r.children?.length }"
+                    @click="pickPriority(r)"
+                >
+                  <span class="rail-rank">{{ i + 1 }}</span>
+                  <i class="dot" :style="{ background: MASTERY_COLORS[r.level] }"></i>
+                  <span class="rail-name">{{ r.name }}</span>
+                  <span v-if="railVisited.has(r.name)" class="rail-done" title="已经走过（记在本机，刷新不丢）">✓</span>
+                  <span class="rail-meta" :title="railMetaTitle(r)">{{ railPercent(r) }}%</span>
+                </button>
+                <button
+                    v-if="r.children?.length"
+                    class="rail-fold"
+                    :class="{ open: expandedFamilies.has(r.name) }"
+                    :title="`「${r.name}」下面还收着 ${r.children.length} 个概念：${r.children.map(c => c.name).join('、')}`"
+                    @click.stop="toggleFamily(r.name)"
+                >含 {{ r.children.length }}</button>
+              </div>
+              <div v-if="r.children?.length && expandedFamilies.has(r.name)" class="rail-kids">
+                <button
+                    v-for="c in r.children"
+                    :key="c.name"
+                    class="rail-row kid"
+                    :class="{ on: spotlightTier === 2 && c.name === spotlightName }"
+                    @click="pickPriority(c)"
+                >
+                  <span class="rail-rank"></span>
+                  <i class="dot" :style="{ background: MASTERY_COLORS[c.level] }"></i>
+                  <span class="rail-name">{{ c.name }}</span>
+                  <span v-if="railVisited.has(c.name)" class="rail-done" title="已经走过">✓</span>
+                  <span class="rail-meta" :title="railMetaTitle(c)">{{ railPercent(c) }}%</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+
         <p class="rail-foot">
-          点一行 → 换一条聚光灯，详情跟着换
+          {{ railView === 'groups' ? '点一类 → 只看这一类的成员' : '点一行 → 换一条聚光灯，详情跟着换' }}
           <button v-if="railVisited.size" class="rail-reset" title="清掉所有勾，走廊从头排" @click.stop="clearRailVisited">清空已看</button>
         </p>
+        <p v-if="foldedCount" class="rail-foot fold-note">
+          已把 {{ foldedCount }} 个「属于某概念」的下位折进父行（{{ isaChildrenOf.size }} 族），点「含 N」展开
+          <button class="rail-reset" title="一名一行，不折叠" @click.stop="toggleRailFold">取消折叠</button>
+        </p>
+        <p v-else-if="isaChildrenOf.size" class="rail-foot fold-note">
+          已关闭折叠 · {{ isaChildrenOf.size }} 族下位各占一行
+          <button class="rail-reset" title="把下位折进父行" @click.stop="toggleRailFold">重新折叠</button>
+        </p>
         <button
-          v-if="priorityQueue.length > RAIL_PREVIEW"
+          v-if="railView === 'groups'"
           class="rail-more"
-          @click.stop="railExpanded = !railExpanded"
-        >{{ railExpanded ? '收起，只看前 12 条' : `展开全部 ${priorityQueue.length} 条` }}</button>
+          title="不想分类时，直接看全部候选的平铺列表"
+          @click.stop="openFlat"
+        >不分大类，看全部 {{ priorityQueue.length }} 行</button>
+        <button
+          v-else-if="nextGroup"
+          class="rail-more"
+          :title="`进入「${nextGroup.name}」（${nextGroup.size} 行）`"
+          @click.stop="openNextGroup"
+        >下一个大类：{{ nextGroup.name }} ›</button>
       </aside>
 
       <!-- 缩放控制：演示时不用滚轮也能放大到某个节点 -->
@@ -2608,6 +3126,21 @@ function dragBehavior() {
   background: var(--color-bg);
 }
 
+/*
+ * 聚光灯切换时「光里 / 光外」是渐变的，不是啪一下换掉。
+ * d3 直接写 style.opacity，所以这里只加过渡、不设值；:deep 是因为这些元素由 d3 建，
+ * scoped 属性选不中。只过渡 opacity/fill：位置由 d3 的 attr 过渡管，两者不打架。
+ */
+.canvas :deep(circle.node) {
+  transition: opacity .3s ease, fill .3s ease, stroke .3s ease;
+}
+.canvas :deep(text.nl) {
+  transition: opacity .3s ease;
+}
+.canvas :deep(g > line) {
+  transition: stroke-opacity .3s ease;
+}
+
 /* 加载提示浮在画布上，不挤占 svg 高度（否则每次加载画布都会抖一下） */
 .canvas-loading {
   position: absolute;
@@ -2871,8 +3404,14 @@ function dragBehavior() {
 .spot-bar {
   position: absolute;
   top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
+  /* 走廊常驻左上（left 12 + width 234），状态条原来按画布居中，
+     左半截会被走廊压住——「纵列」两个字直接被盖掉。
+     现在改成在「走廊右边缘 → 抽屉左边缘」这段空白里居中：
+     left 让开走廊，right 由模板按抽屉是否打开绑定，width:max-content + margin auto 居中 */
+  left: 258px;
+  right: 12px;
+  width: max-content;
+  margin: 0 auto;
   z-index: 6;
   display: flex;
   align-items: center;
@@ -2881,14 +3420,19 @@ function dragBehavior() {
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid #e2e6ea;
   border-radius: 18px;
-  max-width: calc(100% - 24px);
   white-space: nowrap;
   box-shadow: 0 2px 10px rgba(20, 40, 70, 0.08);
   font-size: 12px;
   color: #3a4654;
-  white-space: nowrap;
 }
-.spot-bar b { font-size: 13px; color: #1f2d3d; }
+/* 概念名可能很长：状态条不换行，长名字自己省略，别把「退出聚光灯」挤出画面 */
+.spot-bar b {
+  font-size: 13px;
+  color: #1f2d3d;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .spot-tag {
   padding: 1px 8px;
   border-radius: 10px;
@@ -2906,7 +3450,9 @@ function dragBehavior() {
   /* 要盖过左下角的图例（z-index 10）：展开成 300 行时二者会在底部重叠，
      图例压在「收起」按钮上会让按钮点不动 */
   z-index: 12;
-  width: 208px;
+  /* 234px：大类名比原来的概念名长（「细胞的结构与统一性」要 9 个字），208px 会被截成
+     「细胞的结构与统…」——截断的类名等于没有类名，宁可把卡片放宽一点 */
+  width: 234px;
   max-height: calc(100% - 24px);
   display: flex;
   flex-direction: column;
@@ -2939,11 +3485,62 @@ function dragBehavior() {
 .rail-more:hover { background: #e8f1fd; }
 .rail h4 { margin: 0 0 2px; font-size: 13px; color: #1f2d3d; }
 .rail-hint { margin: 0 0 8px; font-size: 11px; color: #8a96a3; line-height: 1.5; }
+
+/* 大类行：一行装下类名 + 成员数 + 该类平均掌握度 + 进入箭头。
+   这里是「门」，不是「抽屉」——点了会换页，所以右侧是 › 而不是 ▾ */
+.rail-group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 7px 4px;
+  border: 0;
+  border-bottom: 1px solid #eef2f6;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: #2c3a49;
+}
+.rail-group-head:hover { background: #f4f7fb; color: #1b4b8f; }
+.rail-caret { width: 8px; color: #9aa4af; font-size: 13px; flex: none; }
+.rail-group-head:hover .rail-caret { color: #2f6fd0; }
+.rail-group-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 成员数：让「这一类到底有多少条」不用点进去就知道 */
+.rail-group-count {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #eef2f7;
+  color: #6b7885;
+  font-size: 10px;
+  font-weight: 500;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+/* 类内页顶部「‹ 返回大类」：退路要一直在，不能靠浏览器后退 */
+.rail-back {
+  display: block;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: #f4f7fb;
+  color: #2f5d8a;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.rail-back:hover { background: #e8f1fd; color: #1b4b8f; }
 .rail-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 5px 4px;
   border: 0;
   border-radius: 6px;
@@ -2953,6 +3550,31 @@ function dragBehavior() {
   font-size: 12px;
   color: #3a4654;
 }
+/* 一行 = 主按钮 + 右侧「含 N」。主按钮自己不再占满宽度，否则折叠按钮会被挤到下一行 */
+.rail-item { display: block; }
+.rail-line { display: flex; align-items: center; gap: 2px; }
+/* 族行（收了下位的那行）：左侧加一道细竖线，暗示「它是个容器」而不是普通概念 */
+.rail-row.fam .rail-name { font-weight: 600; color: #1f2d3d; }
+.rail-fold {
+  flex: none;
+  padding: 2px 5px;
+  border: 1px solid #dbe6f5;
+  border-radius: 999px;
+  background: #f3f7fd;
+  color: #2f6fd0;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.rail-fold:hover { background: #e8f1fd; }
+.rail-fold.open { background: #2f6fd0; border-color: #2f6fd0; color: #fff; }
+/* 展开出来的下位：缩进 + 左侧竖线，读作「这几个属于上面那行」 */
+.rail-kids {
+  margin: 0 0 2px 14px;
+  padding-left: 6px;
+  border-left: 2px solid #e3ebf5;
+}
+.rail-row.kid { font-size: 11.5px; color: #55636f; }
 .rail-row:hover { background: #f2f6fb; }
 .rail-row.on {
   background: #e8f1ff;

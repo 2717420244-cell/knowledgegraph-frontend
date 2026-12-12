@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   askQuestion,
@@ -240,7 +240,9 @@ async function send() {
   scrollToBottom()
 
   // 占位一条"思考中"的 AI 消息
-  const aiMsg = { role: 'ai', content: '', loading: true, streaming: true, showPaths: false }
+  // 必须用 reactive：messages 是 ref([])，push 进去的普通对象在模板里读到的是代理副本，
+  // 直接改 aiMsg.xxx 不会触发重渲染 —— 表现就是「答案憋到最后一次性出现、按钮一直显示生成中」。
+  const aiMsg = reactive({ role: 'ai', content: '', loading: true, streaming: true, showPaths: false })
   messages.value.push(aiMsg)
   scrollToBottom()
 
