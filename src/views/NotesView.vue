@@ -89,16 +89,32 @@ function formatDate(value) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+/** 导入/编辑之后的保底轮询窗口：这段时间内即便暂时没有 parsing/queued，也继续轮询 */
+let pollWindowUntil = 0
+
+function keepPollingFor(ms) {
+  pollWindowUntil = Date.now() + ms
+  ensurePolling()
+}
+
 /**
- * 有笔记在解析中就每 4 秒刷新一次列表，全部解析完自动停。
+ * 有笔记在解析、或在队列里排队，就每 4 秒刷新一次列表，全部解析完自动停。
+ *
+ * 「排队中」用的是后端回的 queued 字段：状态字段只有 draft/parsing/parsed，
+ * 光看 draft 分不清「等着解析」还是「压根没打算解析」。导入后队列可能几十秒才轮到最后一篇，
+ * 所以再加一个保底窗口（keepPollingFor），避免队列还没开始跑就停止轮询。
  */
 function ensurePolling() {
-  const hasParsing = notes.value.some(n => n.status === 'parsing')
-  if (hasParsing && !pollTimer) {
+  const hasWork = notes.value.some(n => n.status === 'parsing' || n.queued)
+  const inWindow = Date.now() < pollWindowUntil
+  if ((hasWork || inWindow) && !pollTimer) {
     pollTimer = setInterval(() => {
       if (!loading.value) loadNotes()
+      if (Date.now() >= pollWindowUntil && !notes.value.some(n => n.status === 'parsing' || n.queued)) {
+        stopPolling()
+      }
     }, 4000)
-  } else if (!hasParsing) {
+  } else if (!hasWork && !inWindow) {
     stopPolling()
   }
 }
@@ -214,9 +230,14 @@ async function submitForm() {
     showDialog.value = false
     await loadNotes()
     if (saved && saved.status === 'draft' && wasParsed) {
-      // 服务端在正文变更时清掉了该笔记的图谱并退回 draft，这里必须说清楚，
-      // 否则用户只会看到「已解析」变成「未解析」，不知道图谱已经不完整了。
-      ui.toast('正文已修改，原图谱已失效，请重新解析', 'warning')
+      // 服务端在正文变更时清掉了该笔记的图谱并退回 draft，6 秒防抖后自动重解析。
+      // 这里要说清楚「正在重新解析」，否则用户只会看到「已解析」变成「未解析」。
+      ui.toast('正文已修改，原图谱已失效，正在自动重新解析…', 'warning', 5000)
+      keepPollingFor(2 * 60 * 1000)
+    } else if (saved && saved.status === 'draft') {
+      // 新建/改草稿也会自动入队，给个提示免得用户以为要手动点「解析」
+      keepPollingFor(2 * 60 * 1000)
+      ui.toast('已保存，后台开始解析', 'success')
     } else {
       ui.toast('笔记已保存', 'success')
     }
@@ -298,13 +319,14 @@ async function handleImportSamples() {
   importing.value = true
   importProgress.value = null
   try {
-    const { created, parsed, failed } = await importSampleNotes({
+    const { created, failed } = await importSampleNotes({
       onProgress: p => { importProgress.value = p }
     })
     await loadNotes()
-    let msg = `导入完成：成功 ${created} 篇，已解析 ${parsed} 篇`
-    if (failed > 0) msg += `，失败 ${failed} 篇（可稍后在列表中手动点「解析」重试）`
+    let msg = `已载入 ${created} 篇示例笔记，后台正在排队解析`
+    if (failed > 0) msg += `，失败 ${failed} 篇`
     ui.toast(msg, failed > 0 ? 'warning' : 'success', 6000)
+    if (created > 0) keepPollingFor(5 * 60 * 1000)
   } catch (e) {
     ui.toast('导入失败：' + (e.message || '未知错误'), 'error')
   } finally {
@@ -375,55 +397,39 @@ async function importFiles(files) {
 
   const ok = await ui.confirm({
     title: '导入文件',
-    message: `将导入 ${accepted.length} 个文件为笔记，并逐个调用大模型解析（每个约 10~30 秒）。现在开始吗？`,
+    message: `将导入 ${accepted.length} 个文件为笔记。上传完成后解析会在后台自动排队执行（每篇约 10~30 秒），你可以先去做别的。现在开始吗？`,
     confirmText: '开始导入'
   })
   if (!ok) return
 
   uploading.value = true
   let created = 0
-  let parsed = 0
   let failed = 0
-  let rateLimited = false
 
   try {
     for (let i = 0; i < accepted.length; i++) {
       const file = accepted[i]
       uploadProgress.value = { index: i, total: accepted.length, name: file.name, phase: 'creating' }
 
-      let noteId = null
       try {
-        const vo = await importNoteFile(file)
-        noteId = vo.id
+        await importNoteFile(file)
         created++
       } catch (e) {
         failed++
         ui.toast(`《${file.name}》导入失败：${e.message || '未知错误'}`, 'error', 5000)
-        continue
-      }
-
-      if (rateLimited) continue    // 已被限流，剩下的先留 draft
-
-      uploadProgress.value = { index: i, total: accepted.length, name: file.name, phase: 'parsing' }
-      try {
-        await parseNote(noteId)
-        parsed++
-      } catch (e) {
-        failed++
-        if ((e.message || '').includes('操作太频繁')) {
-          rateLimited = true
-          ui.toast('已达解析上限（5 次/分钟），剩余笔记保留为「未解析」，稍后可手动解析', 'warning', 6000)
-        } else {
-          ui.toast(`《${file.name}》解析失败：${e.message || '未知错误'}`, 'error', 5000)
-        }
       }
       await loadNotes()
     }
 
     await loadNotes()
-    let msg = `导入完成：新建 ${created} 篇，已解析 ${parsed} 篇`
-    if (failed > 0) msg += `，失败 ${failed} 篇`
-    ui.toast(msg, failed > 0 || rateLimited ? 'warning' : 'success', 6000)
+    // 解析由服务端队列接手：这里只等状态变化，不再逐篇调 /parse
+    if (created > 0) {
+      keepPollingFor(3 * 60 * 1000)
+      ui.toast(`已上传 ${created} 篇，后台正在排队解析（列表里状态会自己变）`, 'success', 6000)
+    }
+    if (failed > 0) {
+      ui.toast(`有 ${failed} 篇上传失败`, 'warning', 5000)
+    }
   } catch (e) {
     ui.toast('导入失败：' + (e.message || '未知错误'), 'error')
   } finally {
@@ -471,8 +477,8 @@ async function importFiles(files) {
     <div class="list">
       <article v-for="note in notes" :key="note.id" class="note-card">
         <header class="note-meta-row">
-          <span class="badge" :class="note.status">
-            <i class="dot" />{{ statusText(note.status) }}
+          <span class="badge" :class="note.queued ? 'parsing' : note.status">
+            <i class="dot" />{{ note.queued && note.status === 'draft' ? '排队中' : statusText(note.status) }}
           </span>
           <span class="meta-item">{{ fileTypeText(note.fileType) }}</span>
           <span class="meta-item">{{ formatDate(note.createdAt) }}</span>
@@ -513,18 +519,17 @@ async function importFiles(files) {
 
       <!-- 文件导入进度 -->
       <div v-if="uploading" class="empty importing">
-        <p class="empty-title">正在导入文件...</p>
+        <p class="empty-title">正在上传文件...</p>
         <p v-if="uploadProgress" class="empty-desc">
           第 {{ uploadProgress.index + 1 }} / {{ uploadProgress.total }} 个：《{{ uploadProgress.name }}》
-          {{ uploadProgress.phase === 'creating' ? '（上传中）' : '（大模型解析中，约 10~30 秒）' }}
         </p>
         <div class="progress-bar">
           <div
               class="progress-inner"
-              :style="{ width: uploadProgress ? ((uploadProgress.index + (uploadProgress.phase === 'parsing' ? 0.5 : 0)) / uploadProgress.total * 100) + '%' : '0%' }"
+              :style="{ width: uploadProgress ? ((uploadProgress.index + 1) / uploadProgress.total * 100) + '%' : '0%' }"
           ></div>
         </div>
-        <p class="empty-tip">导入期间请勿关闭或刷新页面</p>
+        <p class="empty-tip">上传完成后解析会自动在后台排队，可以关掉页面稍后回来看</p>
       </div>
 
       <!-- 导入进度 -->

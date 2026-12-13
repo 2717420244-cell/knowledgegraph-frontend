@@ -2,11 +2,12 @@
  * 内置示例笔记（P2-10 空状态引导）。
  *
  * 用途：新用户零笔记时，NotesView 空状态提供「载入示例笔记」一键导入，
- * 逐篇 createNote + parseNote，让用户最快看到"笔记 → 图谱 → 问答"完整链路。
+ * 逐篇 createNote，解析由后端队列自动完成，让用户最快看到"笔记 → 图谱 → 问答"完整链路。
  *
  * 内容围绕 AI 学习主题，与系统聚焦领域一致；
  * 每篇都保证有可抽取的实体与关系，解析后能形成 ≥30 节点的图谱。
  */
+import { createNote } from '@/api/notes'
 
 export const SAMPLE_NOTES = [
   {
@@ -121,30 +122,26 @@ GraphRAG 是把知识图谱引入 RAG 流程的增强方案，解决传统 RAG"�
 ]
 
 /**
- * 逐篇导入示例笔记：createNote + parseNote。
- * 返回 { created, parsed, failed } 统计。
+ * 逐篇导入示例笔记：只 createNote，解析由后端的解析队列自动接手。
+ * 返回 { created, failed } 统计。
  *
- * 注意：parseNote 每篇要 10~30 秒（调 LLM），调用方必须给出进度提示。
+ * 以前这里是 createNote + parseNote 串行，撞上「每分钟 5 次」的限流就停住；
+ * 现在创建接口自己会把笔记塞进队列，前端只需要把文件传完。
  */
 export async function importSampleNotes({ onProgress } = {}) {
   let created = 0
-  let parsed = 0
   let failed = 0
 
   for (let i = 0; i < SAMPLE_NOTES.length; i++) {
     const note = SAMPLE_NOTES[i]
     try {
       if (onProgress) onProgress({ index: i, total: SAMPLE_NOTES.length, title: note.title, phase: 'creating' })
-      const vo = await createNote({
+      await createNote({
         title: note.title,
         content: note.content,
         sourceUrl: note.sourceUrl
       })
       created++
-
-      if (onProgress) onProgress({ index: i, total: SAMPLE_NOTES.length, title: note.title, phase: 'parsing' })
-      await parseNote(vo.id)
-      parsed++
     } catch (e) {
       failed++
       // 单篇失败不中断整体导入
@@ -152,5 +149,5 @@ export async function importSampleNotes({ onProgress } = {}) {
     }
   }
 
-  return { created, parsed, failed }
+  return { created, failed }
 }
