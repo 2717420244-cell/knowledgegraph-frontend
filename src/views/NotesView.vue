@@ -2,7 +2,7 @@
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  listNotes, getNote, createNote, updateNote, deleteNote, searchNotes, parseNote, importNoteFile
+  listNotes, getNote, createNote, updateNote, deleteNote, searchNotes, importNoteFile
 } from '@/api/notes'
 import { importSampleNotes, SAMPLE_NOTES } from '@/api/samples'
 import ModalShell from '@/components/ModalShell.vue'
@@ -41,9 +41,6 @@ const form = ref({ title: '', content: '', sourceUrl: '' })
 
 // 搜索
 const keyword = ref('')
-
-// 正在解析的笔记 id（本次会话内点击触发的，用于按钮即时禁用）
-const parsingId = ref(null)
 
 // 导出全部笔记：13 篇就是 13 次请求，要有 loading 态，否则用户会连点
 const exporting = ref(false)
@@ -126,9 +123,9 @@ function stopPolling() {
   }
 }
 
-/** 解析中 = 本地刚点过，或服务端状态是 parsing（刷新后仍能正确禁用按钮） */
+/** 解析中 = 服务端状态是 parsing（解析入口已交给后台队列，前端不再有「点一下解析」） */
 function isParsing(note) {
-  return parsingId.value === note.id || note.status === 'parsing'
+  return note.status === 'parsing'
 }
 
 async function loadNotes() {
@@ -262,30 +259,6 @@ async function remove(note) {
     ui.toast('笔记已删除', 'success')
   } catch (e) {
     ui.toast('删除失败：' + (e.message || '未知错误'), 'error')
-  }
-}
-
-/**
- * 解析笔记。这个要等 10~30 秒，必须有 loading。
- */
-async function parse(note) {
-  const ok = await ui.confirm({
-    title: '解析笔记',
-    message: `解析《${note.title}》？会调用大模型抽取实体关系，需要 10~30 秒。`,
-    confirmText: '开始解析'
-  })
-  if (!ok) return
-  parsingId.value = note.id
-  try {
-    const result = await parseNote(note.id)
-    // cached=true 表示 5 分钟内同一正文解析过，后端直接返回了上次结果、没调模型
-    const suffix = result.cached ? '（5 分钟内解析过，本次未重复调用模型）' : ''
-    ui.toast(`解析完成！新增 ${result.nodeCount} 个实体，${result.edgeCount} 条关系。${suffix}`, 'success', 5000)
-    await loadNotes()
-  } catch (e) {
-    ui.toast('解析失败：' + (e.message || '未知错误'), 'error')
-  } finally {
-    parsingId.value = null
   }
 }
 
@@ -474,7 +447,7 @@ async function importFiles(files) {
         {{ exporting ? '导出中...' : '导出全部' }}
       </button>
       <span class="spacer"></span>
-      <span class="hint-text">解析后可抽取实体关系进入图谱</span>
+      <span class="hint-text">导入或新建后自动解析，解析完进入图谱</span>
     </div>
 
     <p v-if="loading" class="tip">加载中...</p>
@@ -497,9 +470,6 @@ async function importFiles(files) {
         <p class="excerpt">{{ plainExcerpt(note.content, 150) }}</p>
 
         <footer class="actions">
-          <button class="btn primary sm" :disabled="isParsing(note)" @click="parse(note)">
-            {{ isParsing(note) ? '解析中…' : '解析' }}
-          </button>
           <button class="btn ghost sm" @click="openEdit(note)">编辑</button>
           <button class="btn ghost sm" @click="exportNote(note)">导出</button>
           <span class="spacer" />
@@ -514,7 +484,7 @@ async function importFiles(files) {
         </template>
         <template v-else>
           <p class="empty-title">还没有笔记</p>
-          <p class="empty-desc">从零体验要写笔记、等解析，不如先载入示例笔记 ——
+          <p class="empty-desc">从零体验要写笔记、等自动解析，不如先载入示例笔记 ——
             5 篇 AI 主题笔记自动解析成图谱，直接看完整效果。</p>
           <button class="btn primary big" @click="handleImportSamples">
             载入示例笔记（{{ SAMPLE_NOTES.length }} 篇，约 1~3 分钟）

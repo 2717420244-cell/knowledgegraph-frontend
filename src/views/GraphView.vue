@@ -16,7 +16,7 @@ import {
   mergeNode,
   exportGraph
 } from '@/api/graph'
-import { createNote, parseNote, getNote } from '@/api/notes'
+import { createNote, getNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf, GAP_COLORS, gapColorOf } from '@/constants/colors'
 import { getReviewMastery } from '@/api/review'
 import { renderMarkdown } from '@/utils/markdown'
@@ -333,26 +333,31 @@ const showCreateDialog = ref(false)
 const creating = ref(false)
 const newNote = ref({ title: '', content: '' })
 
-/** 新建笔记并立刻解析，解析完刷新图谱 */
-async function createAndParse() {
+/** 新建笔记：写库即返回，解析由后台队列接手，这里只看图谱什么时候长出节点 */
+async function createNoteAndQueue() {
   if (!newNote.value.title.trim() || !newNote.value.content.trim()) {
     ui.toast('标题和正文都要填', 'warning')
     return
   }
   creating.value = true
   try {
-    const note = await createNote({
+    await createNote({
       title: newNote.value.title,
       content: newNote.value.content
     })
-    await parseNote(note.id)
     showCreateDialog.value = false
     newNote.value = { title: '', content: '' }
-    await loadOverview()      // 重新拉图谱，新节点立刻出现
+    ui.toast('已创建，后台正在解析（约 10~30 秒），解析完节点会自己出现', 'success', 6000)
   } catch (e) {
     ui.toast('失败：' + (e.message || '未知错误'), 'error')
+    return
   } finally {
     creating.value = false
+  }
+  // 队列是异步的：先等 6 秒再拉一次，没出来就再试两次，避免用户以为没反应
+  for (let i = 0; i < 3; i++) {
+    await new Promise(r => setTimeout(r, i === 0 ? 6000 : 8000))
+    await loadOverview()
   }
 }
 
@@ -2578,7 +2583,7 @@ function dragBehavior() {
           placeholder="搜索知识点"
           @keyup.enter="handleSearch"
       />
-      <button class="btn primary" @click="showCreateDialog = true">+ 新建并解析</button>
+      <button class="btn primary" @click="showCreateDialog = true">+ 新建笔记</button>
       <button class="btn" :disabled="loading || nodeCount === 0" @click="loadOverview">显示全图</button>
       <select
           v-model.number="minDegree"
@@ -2961,11 +2966,11 @@ function dragBehavior() {
 
     <ModalShell
         v-if="showCreateDialog"
-        title="新建笔记并解析"
+        title="新建笔记并自动解析"
         :closable="!creating"
         @close="showCreateDialog = false"
     >
-      <p>粘贴一段技术笔记，系统会自动抽取实体关系加入图谱。</p>
+      <p>写一段技术笔记，创建后自动解析并抽取实体关系加入图谱。</p>
       <input v-model="newNote.title" placeholder="标题，例如：Transformer 笔记" />
       <textarea
           v-model="newNote.content"
@@ -2974,8 +2979,8 @@ function dragBehavior() {
       ></textarea>
       <template #actions>
         <button class="btn" :disabled="creating" @click="showCreateDialog = false">取消</button>
-        <button class="btn primary" :disabled="creating" @click="createAndParse">
-          {{ creating ? '解析中（约 10-30 秒）...' : '创建并解析' }}
+        <button class="btn primary" :disabled="creating" @click="createNoteAndQueue">
+          {{ creating ? '已提交，等解析…' : '创建' }}
         </button>
       </template>
     </ModalShell>

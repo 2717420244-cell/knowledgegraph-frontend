@@ -106,10 +106,14 @@ function openGraph() {
   router.push('/graph')
 }
 
+/**
+ * 重新解析。解析入口已交给后台队列（导入 / 新建 / 改正文都会自动排队），
+ * 这里保留一个低调的兜底：改了抽取 Prompt、或某篇确实没解析成时，能手动再跑一次。
+ */
 async function parse() {
   const ok = await ui.confirm({
-    title: '解析笔记',
-    message: `解析《${note.value.title}》？会调用大模型抽取实体关系，需要 10~30 秒。`,
+    title: '重新解析笔记',
+    message: `重新解析《${note.value.title}》？会调用大模型抽取实体关系，需要 10~30 秒；同一正文 5 分钟内重复触发会直接复用上次结果。`,
     confirmText: '开始解析'
   })
   if (!ok) return
@@ -173,8 +177,14 @@ function formatTime(value) {
     <div class="page-bar">
       <button class="btn ghost" @click="backToList">← 返回笔记</button>
       <div class="bar-actions" v-if="note">
-        <button class="btn primary" :disabled="isParsing" @click="parse">
-          {{ isParsing ? '解析中…' : '解析' }}
+        <button
+            v-if="note.status !== 'parsing'"
+            class="btn ghost"
+            :disabled="parsing"
+            title="改过抽取 Prompt、或这篇没解析成时用；平时解析由后台队列自动完成"
+            @click="parse"
+        >
+          {{ parsing ? '解析中…' : '重新解析' }}
         </button>
         <button class="btn" @click="edit">编辑</button>
         <button class="btn" @click="exportNote">导出</button>
