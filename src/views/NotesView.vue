@@ -404,6 +404,7 @@ async function importFiles(files) {
 
   uploading.value = true
   let created = 0
+  let skipped = 0
   let failed = 0
 
   try {
@@ -412,8 +413,10 @@ async function importFiles(files) {
       uploadProgress.value = { index: i, total: accepted.length, name: file.name, phase: 'creating' }
 
       try {
-        await importNoteFile(file)
-        created++
+        const note = await importNoteFile(file)
+        // 服务端按正文 MD5 判重：命中时返回的是已存在的那篇，不能算「新增」
+        if (note?.duplicate) skipped++
+        else created++
       } catch (e) {
         failed++
         ui.toast(`《${file.name}》导入失败：${e.message || '未知错误'}`, 'error', 5000)
@@ -426,6 +429,9 @@ async function importFiles(files) {
     if (created > 0) {
       keepPollingFor(3 * 60 * 1000)
       ui.toast(`已上传 ${created} 篇，后台正在排队解析（列表里状态会自己变）`, 'success', 6000)
+    }
+    if (skipped > 0) {
+      ui.toast(`${skipped} 篇内容与已有笔记完全相同，已跳过（想保留副本请用「新建笔记」手写或改名后再导）`, 'info', 7000)
     }
     if (failed > 0) {
       ui.toast(`有 ${failed} 篇上传失败`, 'warning', 5000)
