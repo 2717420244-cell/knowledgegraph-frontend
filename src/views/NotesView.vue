@@ -9,6 +9,7 @@ import ModalShell from '@/components/ModalShell.vue'
 import { downloadText, sanitizeFilename, timestamp } from '@/utils/download'
 import { noteToMarkdown, notesToMarkdown, statusText } from '@/utils/export-format'
 import { plainExcerpt } from '@/utils/markdown'
+import { queueHint } from '@/utils/queue-hint'
 import { useUiStore } from '@/stores/ui'
 
 const ui = useUiStore()
@@ -127,6 +128,35 @@ function stopPolling() {
 function isParsing(note) {
   return note.status === 'parsing'
 }
+
+/**
+ * 卡片徽章：状态只有 draft/parsing/parsed 三个，但「未解析」要拆成三种情况才不误导——
+ * 排队中（等轮次）、上次失败（有 parseError）、压根没解析过。
+ */
+function badgeClassOf(note) {
+  if (note.status === 'parsing') return 'parsing'
+  if (note.queued) return 'parsing'
+  if (note.status === 'draft' && note.parseError) return 'failed'
+  return note.status
+}
+
+function badgeTextOf(note) {
+  if (note.status === 'parsing') return '解析中'
+  if (note.queued) return '排队中'
+  if (note.status === 'draft' && note.parseError) return '未解析 · 上次失败'
+  return statusText(note.status)
+}
+
+/**
+ * 队列可见性：解析是后台异步的，前端能拿到的只有两个标记——「这篇在解析」「这篇在排队」。
+ * 用它们拼一句「还剩几篇、大约多久」，让导入 12 篇的人知道不是卡死了。
+ *
+ * 12 秒/篇是实测中位数（10~30 秒），只用来给量级，文案必须写「约」。
+ */
+const queueInfo = computed(() => queueHint(
+  notes.value.filter(n => n.status === 'parsing').length,
+  notes.value.filter(n => n.queued).length
+))
 
 async function loadNotes() {
   loading.value = true
@@ -447,7 +477,10 @@ async function importFiles(files) {
         {{ exporting ? '导出中...' : '导出全部' }}
       </button>
       <span class="spacer"></span>
-      <span class="hint-text">导入或新建后自动解析，解析完进入图谱</span>
+      <span v-if="queueInfo.active" class="queue-hint" :title="queueInfo.detail">
+        <i class="queue-dot"></i>{{ queueInfo.text }}
+      </span>
+      <span v-else class="hint-text">导入或新建后自动解析，解析完进入图谱</span>
     </div>
 
     <p v-if="loading" class="tip">加载中...</p>
@@ -456,8 +489,12 @@ async function importFiles(files) {
     <div class="list">
       <article v-for="note in notes" :key="note.id" class="note-card">
         <header class="note-meta-row">
-          <span class="badge" :class="note.queued ? 'parsing' : note.status">
-            <i class="dot" />{{ note.queued && note.status === 'draft' ? '排队中' : statusText(note.status) }}
+          <span
+              class="badge"
+              :class="badgeClassOf(note)"
+              :title="note.parseError ? `上次解析失败：${note.parseError}` : ''"
+          >
+            <i class="dot" />{{ badgeTextOf(note) }}
           </span>
           <span class="meta-item">{{ fileTypeText(note.fileType) }}</span>
           <span class="meta-item">{{ formatDate(note.createdAt) }}</span>
@@ -577,6 +614,29 @@ async function importFiles(files) {
 .search:focus { border-color: var(--color-primary); }
 .hint-text { font-size: 12px; color: var(--color-text-faint); }
 
+/* 队列进度：解析/排队时替换掉默认提示，让「还要等多久」可见 */
+.queue-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-primary);
+  background: rgba(47, 111, 168, .08);
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+.queue-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  animation: queue-pulse 1.2s ease-in-out infinite;
+}
+@keyframes queue-pulse {
+  0%, 100% { opacity: .35; transform: scale(.85); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
 /* 隐藏原生 file input，点「导入文件」按钮时用 JS 触发 */
 .file-input { display: none; }
 
@@ -694,6 +754,7 @@ async function importFiles(files) {
 .badge.parsed { color: #3c7a2e; background: #e3f2e1; }
 .badge.draft { color: #96680f; background: #fff3d6; }
 .badge.parsing { color: #2f6fa8; background: #e6f0fb; }
+.badge.failed { color: #a63b32; background: #fdeceb; }
 
 .actions {
   display: flex;

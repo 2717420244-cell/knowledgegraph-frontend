@@ -179,7 +179,7 @@ function formatTime(value) {
       <div class="bar-actions" v-if="note">
         <button
             v-if="note.status !== 'parsing'"
-            class="btn ghost"
+            :class="note.status === 'draft' && note.parseError ? 'btn' : 'btn ghost'"
             :disabled="parsing"
             title="改过抽取 Prompt、或这篇没解析成时用；平时解析由后台队列自动完成"
             @click="parse"
@@ -212,7 +212,11 @@ function formatTime(value) {
         来源：<a :href="note.sourceUrl" target="_blank" rel="noopener noreferrer">{{ note.sourceUrl }}</a>
       </p>
       <div class="markdown" v-html="bodyHtml"></div>
-      <p v-if="note.status === 'draft'" class="paper-hint">
+      <p v-if="note.status === 'draft' && note.parseError" class="paper-hint failed">
+        上次自动解析没有成功：{{ note.parseError }}<br />
+        这篇笔记还没进入图谱，问答也引用不到它。可以点右上角「重新解析」再试一次；反复失败的话，多半是模型侧返回了无法解析的 JSON，正文写得过于零散时也会这样。
+      </p>
+      <p v-else-if="note.status === 'draft'" class="paper-hint">
         这篇笔记还没解析，标题和正文还不会进入图谱，问答也引用不到它。
       </p>
       </article>
@@ -408,6 +412,13 @@ function formatTime(value) {
   border: 1px solid #f3e0b0;
   font-size: 12px;
   color: #8a5a00;
+}
+/* 失败提示用红系，与「还没解析」的中性黄区分开：这是需要用户处理的状态 */
+.paper-hint.failed {
+  background: #fdeceb;
+  border-color: #f2c9c5;
+  color: #a63b32;
+  line-height: 1.7;
 }
 
 .inline { margin-left: 8px; }
