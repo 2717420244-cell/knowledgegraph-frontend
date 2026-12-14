@@ -20,7 +20,6 @@ import { createNote, getNote } from '@/api/notes'
 import { LABEL_COLORS, GRAPH_LABELS, colorOf, topicColorOf, MASTERY_COLORS, MASTERY_LABELS, masteryColorOf, GAP_COLORS, gapColorOf } from '@/constants/colors'
 import { getReviewMastery } from '@/api/review'
 import { renderMarkdown } from '@/utils/markdown'
-import { masteryText } from '@/utils/mastery'
 import { downloadText, timestamp } from '@/utils/download'
 import { exportSvgToPng } from '@/utils/export-image'
 import { useUiStore } from '@/stores/ui'
@@ -102,6 +101,8 @@ const selectedNode = ref(null)
 /** 抽屉第二视图：点「出自笔记」后就地把正文铺在面板里（null = 回到概念视图） */
 const drawerNote = ref(null)
 const drawerNoteLoading = ref(false)
+/** 抽屉底部「纠错 ▾」是否展开：默认收起，合并/删除实体是低频维护动作 */
+const drawerFixOpen = ref(false)
 const noteBodyHtml = computed(() => renderMarkdown(stripLeadingTitle(drawerNote.value?.content || '', drawerNote.value?.title || '')))
 
 // ==================== 人工纠错状态（#24）====================
@@ -149,14 +150,6 @@ function clearEdgeSelection() {
   if (!selectedEdge.value) return
   selectedEdge.value = null
   applyEdgeSelection()
-}
-
-/** 抽屉里的一行邻居 → 一条边的三要素（方向跟着 nb.outgoing 走） */
-function edgeOfNeighbor(nb) {
-  const me = selectedNode.value?.name
-  return nb.outgoing
-      ? { source: me, relation: nb.relation, target: nb.otherName }
-      : { source: nb.otherName, relation: nb.relation, target: me }
 }
 
 function openEdgeEditor(edge) {
@@ -274,6 +267,8 @@ async function selectNode(d) {
   clearEdgeSelection()
   // 换节点时回到概念视图：否则会看到新概念的头衔配上一篇旧笔记的正文
   drawerNote.value = null
+  // 换节点时收起「纠错」：低频维护动作不该跟着每次换人保持展开
+  drawerFixOpen.value = false
   try {
     selectedNode.value = await getNodeDetail(d.name)
   } catch (e) {
@@ -2816,9 +2811,11 @@ function dragBehavior() {
             {{ masteryOf(selectedNode.name) ? MASTERY_LABELS[masteryOf(selectedNode.name).level] : '未测' }}
           </span>
           <template v-if="masteryOf(selectedNode.name)">
-            <span class="mastery-text">
-              测过 {{ masteryOf(selectedNode.name).total }} 次 · 对 {{ masteryOf(selectedNode.name).correct }} 次
-              · {{ masteryText(masteryOf(selectedNode.name).total, masteryOf(selectedNode.name).rate) }}
+              <span class="mastery-text">
+                测过 {{ masteryOf(selectedNode.name).total }} 次 · 对 {{ masteryOf(selectedNode.name).correct }} 次
+              · {{ masteryOf(selectedNode.name).total >= 3
+                    ? Math.round((masteryOf(selectedNode.name).rate || 0) * 100) + '%'
+                    : '满 3 题后给正确率' }}
             </span>
           </template>
           <template v-else>
@@ -2855,25 +2852,10 @@ function dragBehavior() {
           </div>
         </div>
 
-        <!-- 宽面板：左边看关系、右边直接进原文，不用滚到底部找「出自笔记」 -->
+        <!-- 宽面板：只留「出自笔记」。关系列表与合并/删除实体已从抽屉下线——
+             关系在画布上点连线即可改类型/删边（连线操作条），合并/删除实体是低频维护动作，
+             收进底部「纠错 ▾」（默认收起），不再占两行主按钮。 -->
         <div class="drawer-cols">
-          <div class="col">
-            <h4>关联知识点</h4>
-            <ul>
-              <li v-for="(nb, i) in selectedNode.neighbors" :key="i" class="neighbor-row">
-                <span class="neighbor-text">
-                  {{ nb.outgoing ? '→' : '←' }}
-                  <b>{{ nb.relation }}</b>
-                  {{ nb.otherName }}
-                </span>
-                <span class="neighbor-ops">
-                  <button class="mini-btn" @click="openEdgeEditor(edgeOfNeighbor(nb))">改类型</button>
-                  <button class="mini-btn danger" @click="confirmDeleteEdge(edgeOfNeighbor(nb))">删除</button>
-                </span>
-              </li>
-              <li v-if="!selectedNode.neighbors.length" class="empty-row">还没有关联知识点</li>
-            </ul>
-          </div>
           <div class="col">
             <h4>出自笔记 <span class="col-hint">点标题就地读正文</span></h4>
             <ul>
@@ -2885,9 +2867,18 @@ function dragBehavior() {
               </li>
               <li v-if="!selectedNode.sourceNotes.length" class="empty-row">没有溯源笔记</li>
             </ul>
-            <div class="drawer-actions">
-              <button class="btn" @click="openMergePanel">合并到其他实体…</button>
-              <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
+            <div class="drawer-fix">
+              <button class="fix-toggle" :class="{ on: drawerFixOpen }" @click="drawerFixOpen = !drawerFixOpen">
+                纠错
+                <span class="fix-caret">{{ drawerFixOpen ? '▾' : '▸' }}</span>
+              </button>
+              <template v-if="drawerFixOpen">
+                <p class="fix-hint">删掉的实体与边会记进纠错登记，重新解析这篇笔记也不会被写回来。</p>
+                <div class="drawer-actions">
+                  <button class="btn" @click="openMergePanel">合并到其他实体…</button>
+                  <button class="btn danger" @click="confirmDeleteNode">删除此实体</button>
+                </div>
+              </template>
             </div>
           </div>
         </div>
@@ -3271,14 +3262,6 @@ function dragBehavior() {
 .drawer h4 { margin: 16px 0 8px; font-size: 13px; color: var(--color-text-muted); }
 .drawer ul { list-style: none; font-size: 13px; }
 .drawer li { padding: 5px 0; border-bottom: 1px solid #f2f2f2; }
-.drawer li.neighbor-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.neighbor-text { flex: 1; min-width: 0; word-break: break-all; }
-.neighbor-ops { display: flex; gap: 4px; flex-shrink: 0; }
 .empty-row { color: var(--color-text-faint); }
 
 .drawer-quick {
@@ -3309,15 +3292,28 @@ function dragBehavior() {
 .gap-line.g-0 { border-left-color: #d1495b; background: #fdf0f1; color: #8c2f3a; }
 .gap-line.g-1, .gap-line.g-2 { border-left-color: #e8b44a; background: #fdf7e8; color: #7a5a12; }
 
+/* 纠错：默认收起的一行小字入口。合并/删除实体是低频维护动作，
+   之前是两个整宽按钮并排，占了抽屉底部最显眼的位置 */
+.drawer-fix { margin-top: 16px; padding-top: 10px; border-top: 1px dashed #eceff3; }
+.fix-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  font-size: 12px;
+  color: #8a97a8;
+  cursor: pointer;
+}
+.fix-toggle:hover, .fix-toggle.on { color: #2f6fd0; }
+.fix-caret { font-size: 10px; }
+.fix-hint { margin: 8px 0 0; font-size: 11px; line-height: 1.6; color: var(--color-text-faint); }
 .drawer-actions {
-  position: sticky;
-  bottom: -20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 24px;
-  padding: 12px 0 4px;
-  background: var(--color-surface);
+  margin-top: 10px;
 }
 .drawer-actions .btn { width: 100%; }
 
@@ -3717,15 +3713,12 @@ function dragBehavior() {
 .src-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .src-go { flex: none; font-size: 12px; color: #2f6fd0; }
 
-/* ---------- 宽面板两列：左关系、右原文 ---------- */
+/* ---------- 宽面板：单列（关系列表已下线，只留「出自笔记」） ---------- */
 .drawer-cols {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 0 18px;
   align-items: start;
-}
-@media (max-width: 1180px) {
-  .drawer-cols { grid-template-columns: 1fr; }
 }
 .col-hint { margin-left: 6px; font-size: 11px; font-weight: 400; color: #8a97a8; }
 </style>
