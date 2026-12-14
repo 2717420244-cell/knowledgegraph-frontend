@@ -13,13 +13,47 @@ const topics = ref(null)
 /** 展开中的主题（手风琴：一次只展开一个，32 个主题全展开没法看） */
 const openId = ref(null)
 
-onMounted(load)
+/**
+ * 报告是后台生成的：第一次打开主题页只会看到「生成中」，隔几秒再来就有了。
+ * 轮询次数刻意限死（6 次 × 3 秒），不无限打后端 —— 模型挂了就停下，页面显示「生成中」，
+ * 用户点「刷新」还能再来一次。
+ */
+const POLL_INTERVAL_MS = 3000
+const MAX_POLLS = 6
+let pollTimer = null
+let pollCount = 0
+
+onMounted(async () => {
+  await load()
+  pollReports()
+})
+
+function pendingReports() {
+  const list = topics.value?.topics || []
+  return list.filter(t => t.report && t.report.status === 'pending').length
+}
+
+function pollReports() {
+  clearTimeout(pollTimer)
+  if (!pendingReports() || pollCount >= MAX_POLLS) return
+  pollTimer = setTimeout(async () => {
+    pollCount++
+    try {
+      topics.value = await getTopics()
+    } catch (e) {
+      // 轮询失败不打扰用户：页面上还留着上一份数据
+    }
+    pollReports()
+  }, POLL_INTERVAL_MS)
+}
 
 async function load() {
   loading.value = true
   errorMsg.value = ''
   try {
     topics.value = await getTopics()
+    pollCount = 0
+    pollReports()
   } catch (e) {
     errorMsg.value = e.message || '加载主题失败'
   } finally {
@@ -42,13 +76,18 @@ function openConcept(name) {
 function openNote(id) {
   router.push('/notes/' + id)
 }
+
+/** 报告里的「可以问它的一句话」直接带去问答页（ChatView 支持 ?q= 预填） */
+function askReport(question) {
+  router.push({ path: '/chat', query: { q: question } })
+}
 </script>
 
 <template>
   <div class="topics-page">
     <div class="page-bar">
       <h2>知识主题</h2>
-      <span class="sub">由图谱结构自动聚出，不调用大模型</span>
+      <span class="sub">聚类只由图谱结构算，报告只据结构事实写（每句都能回到成员名或计数）</span>
       <span class="spacer"></span>
       <button class="btn" :disabled="loading" @click="load">刷新</button>
     </div>
@@ -90,6 +129,11 @@ function openNote(id) {
           <button class="topic-head" @click="toggleTopic(t.id)">
             <i class="topic-dot" :style="{ background: topicColorOf(t.id) }"></i>
             <span class="topic-name">{{ t.name }}</span>
+            <span
+              v-if="t.report && t.report.suggestedName"
+              class="topic-suggest"
+              title="这个名字是按整块内容重新概括的，比「簇内度数最高的那个概念」更贴切"
+            >建议名：{{ t.report.suggestedName }}</span>
             <span class="topic-size">
               {{ t.size }} 个概念 · {{ t.edgeCount }} 条内部关系<template v-if="t.noteCount"> · {{ t.noteCount }} 篇笔记</template>
             </span>
@@ -98,6 +142,43 @@ function openNote(id) {
           </button>
 
           <div v-if="openId === t.id" class="topic-body">
+            <!-- 社区报告：先给「这块讲了什么 / 断在哪 / 先看谁」，再给成员清单 -->
+            <div class="report">
+              <template v-if="t.report && t.report.summary">
+                <p class="report-sum">{{ t.report.summary }}</p>
+                <div v-if="t.report.clear && t.report.clear.length" class="report-row">
+                  <span class="body-label">写清了</span>
+                  <span class="report-text">{{ t.report.clear.join('；') }}</span>
+                </div>
+                <div v-if="t.report.gaps && t.report.gaps.length" class="report-row">
+                  <span class="body-label">断在哪</span>
+                  <span class="report-text gaps">{{ t.report.gaps.join('；') }}</span>
+                </div>
+                <div v-if="t.report.order && t.report.order.length" class="report-row">
+                  <span class="body-label">建议顺序</span>
+                  <button
+                    v-for="(name, i) in t.report.order"
+                    :key="'ord-' + t.id + '-' + name"
+                    class="chip plain order"
+                    :title="'第 ' + (i + 1) + ' 个看'"
+                    @click="openConcept(name)"
+                  >{{ i + 1 }}. {{ name }}</button>
+                </div>
+                <div v-if="t.report.question" class="report-ask">
+                  <span class="body-label">可以问它</span>
+                  <button class="chip plain" @click="askReport(t.report.question)">{{ t.report.question }}</button>
+                </div>
+                <p class="report-src">
+                  {{ t.report.source === 'rule'
+                    ? '由结构统计生成（模型不可用时的降级版，每句都是计数）'
+                    : '由结构事实生成，每句都能回到成员名或计数' }}
+                  <template v-if="t.report.status === 'pending'"> · 图有变化，正在重算</template>
+                </p>
+              </template>
+              <p v-else class="report-pending">
+                这一块的摘要正在后台生成…（几秒后自动刷新）
+              </p>
+            </div>
             <div class="body-block">
               <span class="body-label">核心概念</span>
               <button
@@ -336,6 +417,50 @@ function openNote(id) {
   white-space: nowrap;
 }
 .bridge-target em { font-style: normal; color: var(--color-text-faint); }
+
+/* 社区报告：左边一条竖线把它和下面的成员清单分开，表示「这是解读、那不是清单」 */
+.report {
+  margin-top: 12px;
+  padding: 10px 12px 8px;
+  border-left: 3px solid var(--color-primary);
+  background: #f7f9fc;
+  border-radius: 0 10px 10px 0;
+}
+.report-sum {
+  margin: 0 0 6px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--color-text);
+}
+.report-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+.report-text { color: var(--color-text-secondary); line-height: 1.7; }
+.report-text.gaps { color: #b5522f; }
+.report-ask { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.report-src {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--color-text-faint);
+}
+.report-pending {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+.chip.order { font-variant-numeric: tabular-nums; }
+.topic-suggest {
+  font-size: 11px;
+  color: #2c6e9b;
+  background: #eaf3fa;
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
 
 @media (max-width: 900px) {
   .cards { flex-wrap: wrap; }
