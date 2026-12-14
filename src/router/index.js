@@ -35,11 +35,9 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
-    // 主题：标签传播聚簇把概念分成 N 个主题，图谱的「中间层」
+    // 主题已并入概览页的「结构」页签；保留旧地址，收藏夹与外链不会 404
     path: '/topics',
-    name: 'topics',
-    component: () => import('@/views/TopicsView.vue'),
-    meta: { requiresAuth: true }
+    redirect: { path: '/dashboard', query: { tab: 'structure' } }
   },
   {
     // 自测：题目从图谱里出，用来测量「哪些概念真的没掌握」
@@ -55,6 +53,7 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    // 概览：一页两签——结构（主题报告）与进度（规模、缺口、掌握度）
     path: '/dashboard',
     name: 'dashboard',
     component: () => import('@/views/DashboardView.vue'),

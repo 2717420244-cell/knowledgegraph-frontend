@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, onMounted, onUnmounted, watch } from 'vue'
 // 按需引入 echarts：只要饼图 + 柱状图，避免把整个 echarts 打进包里（整包约 1 MB）
 import * as echarts from 'echarts/core'
 import { PieChart, BarChart, RadarChart } from 'echarts/charts'
@@ -9,7 +9,8 @@ import { getStats, getGaps } from '@/api/graph'
 import { getReviewMastery, getReviewPlan } from '@/api/review'
 import { LABEL_COLORS, FALLBACK_COLOR } from '@/constants/colors'
 import { masteryText } from '@/utils/mastery'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import TopicStructurePanel from '@/components/TopicStructurePanel.vue'
 
 echarts.use([PieChart, BarChart, RadarChart, TitleComponent, TooltipComponent, GridComponent, AxisPointerComponent, RadarComponent, LegendComponent, CanvasRenderer])
 
@@ -30,6 +31,33 @@ const masteryLoading = ref(false)
 const masteryError = ref('')
 
 const router = useRouter()
+const route = useRoute()
+
+/**
+ * 一页两签：结构（主题报告）与进度（规模、缺口、掌握度）。
+ * 原来「主题」和「统计」是两个导航项，两页都在讲同一批簇，用户要在两页之间跳才能
+ * 把「这块多大」和「这块我学到哪」对起来；合成一页后，切换只是换一组内容。
+ */
+const tab = ref(route.query.tab === 'structure' ? 'structure' : 'progress')
+const structureRef = ref(null)
+
+function switchTab(name) {
+  if (tab.value === name) return
+  tab.value = name
+  router.replace({ path: '/dashboard', query: name === 'structure' ? { tab: 'structure' } : {} })
+  if (name === 'progress') {
+    // 图表容器是 v-if 出来的，切回来之后要重新 init 一次
+    nextTick(() => renderCharts())
+  }
+}
+
+watch(
+  () => route.query.tab,
+  v => {
+    const next = v === 'structure' ? 'structure' : 'progress'
+    if (next !== tab.value) switchTab(next)
+  }
+)
 
 const labelRef = ref(null)
 const relationRef = ref(null)
@@ -208,6 +236,10 @@ function renderTopNodesBar() {
 
 /** 重新加载 */
 function refresh() {
+  if (tab.value === 'structure') {
+    structureRef.value?.load()
+    return
+  }
   loadStats()
   loadGaps()
   loadMastery()
@@ -342,12 +374,29 @@ function openConcept(name) {
 <template>
   <div class="dashboard-page">
     <div class="page-bar">
-      <h2>统计面板</h2>
-      <span class="sub">图谱规模与分布</span>
+      <h2>概览</h2>
+      <span class="sub">
+        {{ tab === 'structure'
+          ? '聚类只由图结构算，报告只据结构事实写（每句都能回到成员名或计数）'
+          : '规模、缺口与掌握度' }}
+      </span>
       <span class="spacer"></span>
       <button class="btn" :disabled="loading" @click="refresh">刷新</button>
     </div>
 
+    <!-- 结构 / 进度：同一批簇，一个讲「长成什么样」，一个讲「学到哪了」 -->
+    <div class="tabs">
+      <button class="tab" :class="{ on: tab === 'progress' }" @click="switchTab('progress')">
+        进度 · 规模与掌握度
+      </button>
+      <button class="tab" :class="{ on: tab === 'structure' }" @click="switchTab('structure')">
+        结构 · 主题报告
+      </button>
+    </div>
+
+    <TopicStructurePanel v-if="tab === 'structure'" ref="structureRef" />
+
+    <template v-else>
     <p v-if="loading" class="tip">加载中...</p>
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
 
@@ -581,6 +630,7 @@ function openConcept(name) {
     </template>
 
     <p v-else-if="!loading && !errorMsg" class="tip">暂无数据</p>
+    </template>
   </div>
 </template>
 
@@ -592,6 +642,30 @@ function openConcept(name) {
   flex-direction: column;
   overflow-y: auto;
   background: var(--color-bg);
+}
+
+/* 页签：两个视图共用一套簇数据，切换只换内容、不换页面 */
+.tabs {
+  display: flex;
+  gap: 6px;
+  padding: 14px 24px 0;
+}
+.tab {
+  padding: 7px 14px;
+  font-size: 13px;
+  color: var(--color-text-muted);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color .15s ease, border-color .15s ease, background .15s ease;
+}
+.tab:hover { color: var(--color-text); border-color: var(--color-border-strong); }
+.tab.on {
+  color: #fff;
+  font-weight: 600;
+  background: var(--color-primary);
+  border-color: var(--color-primary);
 }
 
 .cards {

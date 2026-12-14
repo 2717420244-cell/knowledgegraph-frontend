@@ -81,17 +81,13 @@ function openNote(id) {
 function askReport(question) {
   router.push({ path: '/chat', query: { q: question } })
 }
+
+/** 父页面（统计面板）的「刷新」按钮要能驱动这一块，所以把 load 暴露出去 */
+defineExpose({ load })
 </script>
 
 <template>
-  <div class="topics-page">
-    <div class="page-bar">
-      <h2>知识主题</h2>
-      <span class="sub">聚类只由图谱结构算，报告只据结构事实写（每句都能回到成员名或计数）</span>
-      <span class="spacer"></span>
-      <button class="btn" :disabled="loading" @click="load">刷新</button>
-    </div>
-
+  <div class="structure-panel">
     <p v-if="loading" class="tip">聚簇计算中…</p>
     <p v-if="errorMsg" class="tip error">{{ errorMsg }}</p>
 
@@ -248,13 +244,11 @@ function askReport(question) {
 </template>
 
 <style scoped>
-.topics-page {
+.structure-panel {
   width: 100%;
-  height: 100%;
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  background: var(--color-bg);
+  gap: 14px;
 }
 
 .cards {

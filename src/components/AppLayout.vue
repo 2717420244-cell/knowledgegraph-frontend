@@ -51,8 +51,9 @@ const navItems = [
     icon: 'M6 4h9l4 4v12H6zM15 4v4h4M9 12h6M9 16h4'
   },
   {
-    path: '/topics',
-    label: '主题',
+    // 「主题」与「统计」原来各占一个导航项，两页讲的是同一批簇，已合并为一页两签
+    path: '/dashboard',
+    label: '概览',
     icon: 'M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z'
   },
   {
@@ -64,11 +65,6 @@ const navItems = [
     path: '/review',
     label: '自测',
     icon: 'M7 4h10a1 1 0 0 1 1 1v15l-6-3-6 3V5a1 1 0 0 1 1-1z'
-  },
-  {
-    path: '/dashboard',
-    label: '统计',
-    icon: 'M4 20V11M10 20V5M16 20v-6M2.5 20h19'
   },
   {
     path: '/settings',
