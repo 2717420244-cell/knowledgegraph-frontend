@@ -503,12 +503,6 @@ function masteryOf(name) {
   return masteryByName?.get(name) || null
 }
 
-/** 去练这一块：带上概念名跳自测页，出题会聚焦到它的邻域 */
-function orderReview(name) {
-  // 顺序由后端按图的前置关系算：目标排最后，越远的前置越靠前
-  router.push({ path: '/review', query: { target: name } })
-}
-
 function practiceConcept(name) {
   // 严格单概念复习：只考这一个概念，素材不足就少出题，不拿邻居凑数
   router.push({ path: '/review', query: { concept: name } })
@@ -530,11 +524,6 @@ const hintText = computed(() => {
 function degreeOf(name) {
   const n = graphNodes.find(x => x.name === name)
   return n ? (n.degree || 0) : null
-}
-
-/** 「问它」：带着概念名跳问答页，那边会开新对话直接提问 */
-function askAbout(name) {
-  router.push({ path: '/chat', query: { q: `「${name}」是什么？它在我的笔记里和哪些概念相关？` } })
 }
 
 // applyNodeColors 已并入 applyVisualState（见下）：颜色、透明度、半径、选中态、悬停态
@@ -780,7 +769,11 @@ function walkLevels(start, map, depth) {
   return rows
 }
 
-/** 档 1：一个主题（簇）。复用主题聚簇的 assignments，不再算第二套分组 */
+/**
+ * 档 1：一个主题（簇）。复用主题聚簇的 assignments，不再算第二套分组。
+ * 抽屉里的「本主题」按钮已下线（视图切换不该混在动作行里），这条档位逻辑保留：
+ * 聚光灯状态条仍认 tier 1，后续若要接「走廊大类 → 聚焦整簇」可直接复用。
+ */
 async function spotlightTopic(id, name) {
   if (id == null || id === -1) {
     ui.toast('这个概念没有归入任何主题（未归类），先看它的单节点视图', 'warning')
@@ -2800,14 +2793,11 @@ function dragBehavior() {
         </button>
         <p class="desc">{{ selectedNode.description || '暂无描述' }}</p>
 
-        <!-- 三个出口：图谱只负责「发起动作」，答案和题目都落在各自页面里 -->
+        <!-- 唯一出口：图谱只负责「发起动作」，题目落在自测页。
+             「问它 / 按顺序复习 / 本主题 / 单节点 / 概念页」已按需求下线：
+             后两个是视图切换（聚光灯仍由走廊进入），概念页与上方「在独立页面打开 →」重复。 -->
         <div class="drawer-quick">
-          <button class="btn primary sm" @click="askAbout(selectedNode.name)">问它</button>
-          <button class="btn sm" @click="practiceConcept(selectedNode.name)">复习它</button>
-          <button class="btn sm" @click="orderReview(selectedNode.name)">按顺序复习</button>
-          <button class="btn sm" title="只看它所在的这一簇" @click="spotlightTopic(clusterOf(selectedNode), clusterNameOf(selectedNode))">本主题</button>
-          <button class="btn sm" title="只看它和一跳邻居" @click="spotlightAround(selectedNode.name, 3)">单节点</button>
-          <button class="btn sm" title="在概念页看它的依赖顺序与出处" @click="openConceptPage(selectedNode.name)">概念页</button>
+          <button class="btn primary sm" title="只考这个概念：题面来自含它的笔记原句，素材不足就少出题" @click="practiceConcept(selectedNode.name)">复习它</button>
         </div>
 
         <p v-if="colorMode === 'gap'" class="gap-line" :class="'g-' + degreeOf(selectedNode.name)">
